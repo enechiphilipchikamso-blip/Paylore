@@ -495,7 +495,7 @@ async function verifyFinalizedSettlement(input: {
   const signatures = body?.signatures;
   const keys = message ? keysOf(message) : [];
   const instructions = message?.instructions;
-  if (!tx || !meta || meta.err !== null || typeof tx.slot !== "number" ||
+  if (!tx || !meta || meta.err !== null || (typeof tx.slot !== "number" && typeof tx.slot !== "bigint") ||
       !Array.isArray(signatures) || !signatures.includes(input.signature) ||
       !signedByKey(message!, input.reserveAuthority) || !Array.isArray(instructions)) {
     throw new PayrollConfidentialSettlementError("settlement_transaction_not_finalized", 409);
@@ -663,7 +663,7 @@ async function verifyFinalizedClaimEscrowFunding(input: {
   }).send();
   const transaction = finalizedInstructions(txResult);
   const meta = object(object(txResult)?.meta);
-  if (!transaction || !meta || meta.err !== null || typeof object(txResult)?.slot !== "number" ||
+  if (!transaction || !meta || meta.err !== null || (typeof object(txResult)?.slot !== "number" && typeof object(txResult)?.slot !== "bigint") ||
       transaction.signature !== input.signature ||
       !transaction.signedBy(input.reserveAuthority) ||
       !isClaimEscrowFundingTransaction({
