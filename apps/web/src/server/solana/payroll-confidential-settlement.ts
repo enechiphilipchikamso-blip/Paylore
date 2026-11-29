@@ -396,6 +396,24 @@ function keysOf(message: Record<string, unknown>): string[] {
     return typeof pubkey === "string" ? pubkey : "";
   });
 }
+/**
+ * Whether `key` signed the message. The Gas Tank is the fee payer (account
+ * index 0) of every transaction the server sends; the Reserve authority signs
+ * as an additional signer. Checking `keys[0]` for the Reserve authority
+ * therefore rejected every real funding and settlement transaction.
+ */
+function signedByKey(message: Record<string, unknown>, key: string): boolean {
+  const required = object(message.header)?.numRequiredSignatures;
+  const values = Array.isArray(message.accountKeys) ? message.accountKeys : [];
+  return values.some((value, index) => {
+    const row = object(value);
+    const pubkey = typeof value === "string" ? value : row?.pubkey;
+    const isSigner = typeof row?.signer === "boolean"
+      ? row.signer
+      : typeof required === "number" && index < required;
+    return pubkey === key && isSigner;
+  });
+}
 function accountsOf(instruction: Record<string, unknown>, keys: string[]): string[] {
   return (Array.isArray(instruction.accounts) ? instruction.accounts : []).map((value) =>
     typeof value === "number" ? keys[value] ?? "" : typeof value === "string" ? value : ""
@@ -479,7 +497,7 @@ async function verifyFinalizedSettlement(input: {
   const instructions = message?.instructions;
   if (!tx || !meta || meta.err !== null || typeof tx.slot !== "number" ||
       !Array.isArray(signatures) || !signatures.includes(input.signature) ||
-      keys[0] !== input.reserveAuthority || !Array.isArray(instructions)) {
+      !signedByKey(message!, input.reserveAuthority) || !Array.isArray(instructions)) {
     throw new PayrollConfidentialSettlementError("settlement_transaction_not_finalized", 409);
   }
   let transferIndex = -1;
@@ -568,6 +586,7 @@ function finalizedInstructions(value: unknown): {
   signature: string;
   keys: string[];
   instructions: Array<Record<string, unknown>>;
+  signedBy: (key: string) => boolean;
 } | null {
   const tx = object(value);
   const body = object(tx?.transaction);
@@ -578,7 +597,10 @@ function finalizedInstructions(value: unknown): {
   const instructions = message.instructions.map(object).filter(
     (item): item is Record<string, unknown> => item !== null
   );
-  return { signature: String(body.signatures[0] ?? ""), keys, instructions };
+  return {
+    signature: String(body.signatures[0] ?? ""), keys, instructions,
+    signedBy: (key) => signedByKey(message, key)
+  };
 }
 
 function isClaimEscrowFundingTransaction(input: {
@@ -643,7 +665,7 @@ async function verifyFinalizedClaimEscrowFunding(input: {
   const meta = object(object(txResult)?.meta);
   if (!transaction || !meta || meta.err !== null || typeof object(txResult)?.slot !== "number" ||
       transaction.signature !== input.signature ||
-      transaction.keys[0] !== input.reserveAuthority ||
+      !transaction.signedBy(input.reserveAuthority) ||
       !isClaimEscrowFundingTransaction({
         transaction, programId: input.programId, reserveToken: input.reserveToken,
         escrowTokenAccount: input.escrowTokenAccount, mint: input.mint, claim: input.claim
@@ -1063,11 +1085,12 @@ async function fundPayrollClaimEscrow(
  * rather than the retryable generic funding/settlement failure.
  */
 async function verifyAllocationClaimCreation(
-  verification: Omit<Parameters<typeof verifyPayrollClaimTransaction>[0], "allowSiblingClaims">,
+  verification: Omit<Parameters<typeof verifyPayrollClaimTransaction>[0], "allowSiblingClaims" | "claimLifecycle">,
   context: { workspaceId: string; allocationId: string }
 ): Promise<void> {
   try {
-    await verifyPayrollClaimTransaction({ ...verification, allowSiblingClaims: true });
+    // Re-verified after creation: the escrow may already be funded on-chain.
+    await verifyPayrollClaimTransaction({ ...verification, allowSiblingClaims: true, claimLifecycle: "active" });
   } catch (error) {
     if (error instanceof PayrollClaimVerificationError) {
       logServerFailure("payroll_claim_creation_verification_failed", error, context);
