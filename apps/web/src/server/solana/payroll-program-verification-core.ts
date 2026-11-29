@@ -171,6 +171,23 @@ export async function verifyPayrollClaimTransaction(input: {
    * and must account for every `create_claim` instruction in the transaction.
    */
   allowSiblingClaims?: boolean;
+  /**
+   * Which Claim PDA lifecycle the account may be in when it is read.
+   *
+   * - `"created"` (default): the claim was just created by this transaction, so
+   *   its escrow is not funded yet and it is unclaimed. Submission and
+   *   sponsorship use this.
+   * - `"active"`: the creation transaction is re-verified later in the claim's
+   *   life (escrow funding, Check funding, contributor settlement). By then the
+   *   program may already have run `mark_claim_escrow_funded` (escrow flag 1)
+   *   or `mark_settlement_pending` (status 3). Requiring the creation-time state
+   *   there rejected every allocation whose funding had landed on-chain, so
+   *   Check funding and the contributor claim could never finish. Identity
+   *   (workspace, contributor, claim id, commitments, escrow, bump) is still
+   *   checked byte for byte; terminal states (claimed, recovered) are not
+   *   accepted, and each caller checks the exact state its own step needs.
+   */
+  claimLifecycle?: "created" | "active";
 }): Promise<void> {
   const config = loadPayloreConfig();
   const programId = config.PAYLORE_PAYROLL_PROGRAM_ID;
@@ -334,6 +351,13 @@ export async function verifyPayrollClaimTransaction(input: {
   const workspaceBytes = Uint8Array.from(
     getAddressEncoder().encode(workspace)
   );
+  const activeLifecycle = input.claimLifecycle === "active";
+  // Escrow flag: 0 = not funded, 1 = funded. Status: 0 = unclaimed,
+  // 1 = claimed, 2 = recovered, 3 = settlement pending.
+  const lifecycleAccepted = (escrowFunded: number | undefined, status: number | undefined) =>
+    activeLifecycle
+      ? (escrowFunded === 0 || escrowFunded === 1) && (status === 0 || status === 3)
+      : escrowFunded === 0 && status === 0;
   for (const expected of expectedClaims.values()) {
     const contributorBytes = Uint8Array.from(
       getAddressEncoder().encode(address(expected.contributorAddress))
@@ -363,12 +387,11 @@ export async function verifyPayrollClaimTransaction(input: {
       !sameBytes(data.subarray(104, 136), commitment) ||
       !sameBytes(data.subarray(136, 168), decodeHex32(expected.amountCommitment)) ||
       !sameBytes(data.subarray(168, 200), getAddressEncoder().encode(address(expected.escrowTokenAccount))) ||
-      data[200] !== 0 ||
-      data[201] !== 0 ||
+      !lifecycleAccepted(data[200], data[201]) ||
       data[202] !== expected.claimBump
     ) {
       throw new PayrollClaimVerificationError(
-        "The finalized Claim PDA account does not match the expected workspace, contributor, allocation, commitment, and unclaimed state."
+        "The finalized Claim PDA account does not match the expected workspace, contributor, allocation, commitment, and claim lifecycle state."
       );
     }
   }
