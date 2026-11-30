@@ -3,7 +3,7 @@ import {
   findAssociatedTokenPda,
   TOKEN_2022_PROGRAM_ADDRESS
 } from "@solana-program/token-2022";
-import { address } from "@solana/kit";
+import { address, getBase58Decoder } from "@solana/kit";
 import { readSolanaRpc } from "./rpc";
 import {
   ConfidentialAccountVerificationError,
@@ -18,6 +18,8 @@ vi.mock("server-only", () => ({}));
 
 const walletAddress = address("11111111111111111111111111111111");
 const mintAddress = address("Vote111111111111111111111111111111111111111");
+const gasTankAddress = "Config1111111111111111111111111111111111111";
+const proofContextAddress = "SysvarC1ock11111111111111111111111111111111";
 const signature = "5".repeat(64);
 
 async function expectedAccount() {
@@ -29,19 +31,72 @@ async function expectedAccount() {
   return tokenAccount;
 }
 
-function finalizedTransaction(instruction: Record<string, unknown>) {
+type RawInstruction = { accounts: string[]; data: number[] };
+
+/** ConfigureAccount: [token account, mint, proof context, owner]. */
+function configureInstruction(
+  tokenAccount: string,
+  options: { mint?: string; owner?: string } = {}
+): RawInstruction {
+  return {
+    accounts: [tokenAccount, options.mint ?? mintAddress, proofContextAddress, options.owner ?? walletAddress],
+    // ConfidentialTransferExtension (27), ConfigureAccount (2), then the decryptable
+    // zero balance (36 bytes), the pending credit counter (8) and the proof offset (1).
+    data: [27, 2, ...new Array<number>(45).fill(0)]
+  };
+}
+
+/** CloseAccount: [token account, destination, owner]. */
+function closeInstruction(tokenAccount: string, destination: string = walletAddress): RawInstruction {
+  return { accounts: [tokenAccount, destination, walletAddress], data: [9] };
+}
+
+/**
+ * A `getTransaction` response requested with `encoding: "json"`: account keys are
+ * strings, instructions reference them by index and carry base58 `data`, and the
+ * signers are the first `numRequiredSignatures` keys.
+ */
+function finalizedTransaction(
+  instruction: RawInstruction,
+  options: { walletSigns?: boolean; err?: unknown } = {}
+) {
+  const keys = [...new Set<string>([
+    ...(options.walletSigns === false ? [gasTankAddress] : []),
+    walletAddress,
+    ...instruction.accounts,
+    TOKEN_2022_PROGRAM_ADDRESS
+  ])];
+  const index = (key: string) => keys.indexOf(key);
   return {
     slot: 42,
+    meta: { err: options.err ?? null, loadedAddresses: { writable: [], readonly: [] } },
     transaction: {
       signatures: [signature],
       message: {
-        accountKeys: [walletAddress, mintAddress],
-        instructions: [instruction]
+        header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 1 },
+        accountKeys: keys,
+        instructions: [{
+          programIdIndex: index(TOKEN_2022_PROGRAM_ADDRESS),
+          accounts: instruction.accounts.map(index),
+          data: getBase58Decoder().decode(Uint8Array.from(instruction.data)),
+          stackHeight: null
+        }]
       }
-    },
-    meta: { err: null }
+    }
   };
 }
+
+const readyAccount = (info: Record<string, unknown>) => ({
+  value: { owner: TOKEN_2022_PROGRAM_ADDRESS, data: { program: "spl-token-2022", parsed: { type: "account", info } } }
+});
+const readyInfo = {
+  owner: walletAddress,
+  mint: mintAddress,
+  extensions: [
+    { extension: "immutableOwner" },
+    { extension: "confidentialTransferAccount", state: { approved: true, allowConfidentialCredits: true } }
+  ]
+};
 
 afterEach(() => {
   vi.resetAllMocks();
@@ -51,46 +106,25 @@ describe("confidential account transaction verification", () => {
   it("accepts finalized setup only for the owner's derived Token-2022 account", async () => {
     const tokenAccount = await expectedAccount();
     vi.mocked(readSolanaRpc)
-      .mockResolvedValueOnce(
-        finalizedTransaction({
-          programId: TOKEN_2022_PROGRAM_ADDRESS,
-          parsed: {
-            type: "configureConfidentialTransferAccount",
-            info: { token: tokenAccount, mint: mintAddress, authority: walletAddress }
-          }
-        })
-      )
-      .mockResolvedValueOnce({
-        value: {
-          owner: TOKEN_2022_PROGRAM_ADDRESS,
-          data: {
-            program: "spl-token-2022",
-            parsed: {
-              type: "account",
-              info: {
-                owner: walletAddress,
-                mint: mintAddress,
-                extensions: [
-                  { extension: "immutableOwner" },
-                  {
-                    extension: "confidentialTransferAccount",
-                    state: { approved: true, allowConfidentialCredits: true }
-                  }
-                ]
-              }
-            }
-          }
-        }
-      });
+      .mockResolvedValueOnce(finalizedTransaction(configureInstruction(tokenAccount)))
+      .mockResolvedValueOnce(readyAccount(readyInfo));
 
     await expect(verifyConfidentialAccountSetup({
       signature,
       walletAddress,
       mintAddress
     })).resolves.toBe(tokenAccount);
+    // The verifier must read raw accounts and data. A jsonParsed response names the
+    // configure instruction's fields `account` and `owner`, depends on the node's
+    // parser version, and has no `parsed` object when the node cannot decode it.
+    expect(vi.mocked(readSolanaRpc).mock.calls[0]).toEqual([
+      "getTransaction",
+      [signature, { encoding: "json", commitment: "finalized", maxSupportedTransactionVersion: 0 }]
+    ]);
   });
 
   it("rejects missing or failed finalized transaction evidence", async () => {
+    const tokenAccount = await expectedAccount();
     vi.mocked(readSolanaRpc).mockResolvedValue(null);
     await expect(verifyConfidentialAccountSetup({
       signature,
@@ -99,13 +133,16 @@ describe("confidential account transaction verification", () => {
     })).rejects.toThrow("not finalized successfully");
 
     vi.mocked(readSolanaRpc).mockResolvedValue(
-      finalizedTransaction({
-        programId: TOKEN_2022_PROGRAM_ADDRESS,
-        parsed: {
-          type: "configureConfidentialTransferAccount",
-          info: { token: walletAddress, mint: mintAddress }
-        }
-      })
+      finalizedTransaction(configureInstruction(tokenAccount), { err: { InstructionError: [0, "Custom"] } })
+    );
+    await expect(verifyConfidentialAccountSetup({
+      signature,
+      walletAddress,
+      mintAddress
+    })).rejects.toThrow("not finalized successfully");
+
+    vi.mocked(readSolanaRpc).mockResolvedValue(
+      finalizedTransaction(configureInstruction(walletAddress))
     );
     await expect(verifyConfidentialAccountSetup({
       signature,
@@ -115,22 +152,30 @@ describe("confidential account transaction verification", () => {
   });
 
   it.each([
-    { label: "another owner", info: { owner: mintAddress, mint: mintAddress, extensions: [{ extension: "immutableOwner" }, { extension: "confidentialTransferAccount", state: { approved: true, allowConfidentialCredits: true } }] } },
-    { label: "another mint", info: { owner: walletAddress, mint: walletAddress, extensions: [{ extension: "immutableOwner" }, { extension: "confidentialTransferAccount", state: { approved: true, allowConfidentialCredits: true } }] } },
-    { label: "missing confidential extension", info: { owner: walletAddress, mint: mintAddress, extensions: [{ extension: "immutableOwner" }] } },
-    { label: "missing immutable owner extension", info: { owner: walletAddress, mint: mintAddress, extensions: [{ extension: "confidentialTransferAccount", state: { approved: true, allowConfidentialCredits: true } }] } },
-    { label: "unapproved extension", info: { owner: walletAddress, mint: mintAddress, extensions: [{ extension: "immutableOwner" }, { extension: "confidentialTransferAccount", state: { approved: false, allowConfidentialCredits: true } }] } },
-    { label: "disabled confidential credits", info: { owner: walletAddress, mint: mintAddress, extensions: [{ extension: "immutableOwner" }, { extension: "confidentialTransferAccount", state: { approved: true, allowConfidentialCredits: false } }] } }
+    { label: "another mint", options: { mint: walletAddress } },
+    { label: "another owner", options: { owner: mintAddress } },
+    { label: "an owner that did not sign", options: {}, transaction: { walletSigns: false } }
+  ])("rejects a setup instruction for $label", async ({ options, transaction }) => {
+    const tokenAccount = await expectedAccount();
+    vi.mocked(readSolanaRpc).mockResolvedValue(
+      finalizedTransaction(configureInstruction(tokenAccount, options), transaction)
+    );
+    await expect(verifyConfidentialAccountSetup({ signature, walletAddress, mintAddress }))
+      .rejects.toMatchObject({ code: "confidential_account_not_ready" });
+  });
+
+  it.each([
+    { label: "another owner", info: { ...readyInfo, owner: mintAddress } },
+    { label: "another mint", info: { ...readyInfo, mint: walletAddress } },
+    { label: "missing confidential extension", info: { ...readyInfo, extensions: [{ extension: "immutableOwner" }] } },
+    { label: "missing immutable owner extension", info: { ...readyInfo, extensions: [readyInfo.extensions[1]] } },
+    { label: "unapproved extension", info: { ...readyInfo, extensions: [readyInfo.extensions[0], { extension: "confidentialTransferAccount", state: { approved: false, allowConfidentialCredits: true } }] } },
+    { label: "disabled confidential credits", info: { ...readyInfo, extensions: [readyInfo.extensions[0], { extension: "confidentialTransferAccount", state: { approved: true, allowConfidentialCredits: false } }] } }
   ])("rejects a finalized account that is not ready: $label", async ({ info }) => {
     const tokenAccount = await expectedAccount();
     vi.mocked(readSolanaRpc)
-      .mockResolvedValueOnce(finalizedTransaction({
-        programId: TOKEN_2022_PROGRAM_ADDRESS,
-        parsed: { type: "configureConfidentialTransferAccount", info: { token: tokenAccount, mint: mintAddress, authority: walletAddress } }
-      }))
-      .mockResolvedValueOnce({
-        value: { owner: TOKEN_2022_PROGRAM_ADDRESS, data: { program: "spl-token-2022", parsed: { type: "account", info } } }
-      });
+      .mockResolvedValueOnce(finalizedTransaction(configureInstruction(tokenAccount)))
+      .mockResolvedValueOnce(readyAccount(info));
     await expect(verifyConfidentialAccountSetup({ signature, walletAddress, mintAddress }))
       .rejects.toMatchObject({ code: "confidential_account_not_ready" });
   });
@@ -138,15 +183,7 @@ describe("confidential account transaction verification", () => {
   it("rejects setup when the derived Token-2022 account is absent", async () => {
     const tokenAccount = await expectedAccount();
     vi.mocked(readSolanaRpc)
-      .mockResolvedValueOnce(
-        finalizedTransaction({
-          programId: TOKEN_2022_PROGRAM_ADDRESS,
-          parsed: {
-            type: "configureConfidentialTransferAccount",
-            info: { token: tokenAccount, mint: mintAddress }
-          }
-        })
-      )
+      .mockResolvedValueOnce(finalizedTransaction(configureInstruction(tokenAccount)))
       .mockResolvedValueOnce({ value: null });
 
     await expect(verifyConfidentialAccountSetup({
@@ -168,17 +205,7 @@ describe("confidential account transaction verification", () => {
   it("accepts an account close only when rent returns to its owner", async () => {
     const tokenAccount = await expectedAccount();
     vi.mocked(readSolanaRpc)
-      .mockResolvedValueOnce(finalizedTransaction({
-        programId: TOKEN_2022_PROGRAM_ADDRESS,
-        parsed: {
-          type: "closeAccount",
-          info: {
-            account: tokenAccount,
-            destination: walletAddress,
-            owner: walletAddress
-          }
-        }
-      }))
+      .mockResolvedValueOnce(finalizedTransaction(closeInstruction(tokenAccount)))
       .mockResolvedValueOnce({ value: null });
     await expect(verifyConfidentialAccountClose({
       signature,
@@ -187,17 +214,7 @@ describe("confidential account transaction verification", () => {
     })).resolves.toBe(tokenAccount);
 
     vi.mocked(readSolanaRpc).mockResolvedValue(
-      finalizedTransaction({
-        programId: TOKEN_2022_PROGRAM_ADDRESS,
-        parsed: {
-          type: "closeAccount",
-          info: {
-            account: tokenAccount,
-            destination: mintAddress,
-            owner: walletAddress
-          }
-        }
-      })
+      finalizedTransaction(closeInstruction(tokenAccount, mintAddress))
     );
     await expect(verifyConfidentialAccountClose({
       signature,
@@ -207,10 +224,7 @@ describe("confidential account transaction verification", () => {
   });
 
   it("rejects a close that targets another owner's derived token account", async () => {
-    vi.mocked(readSolanaRpc).mockResolvedValueOnce(finalizedTransaction({
-      programId: TOKEN_2022_PROGRAM_ADDRESS,
-      parsed: { type: "closeAccount", info: { account: mintAddress, destination: walletAddress, owner: walletAddress } }
-    }));
+    vi.mocked(readSolanaRpc).mockResolvedValueOnce(finalizedTransaction(closeInstruction(mintAddress)));
     await expect(verifyConfidentialAccountClose({ signature, walletAddress, mintAddress }))
       .rejects.toMatchObject({ code: "confidential_account_close_mismatch" });
   });
@@ -218,19 +232,7 @@ describe("confidential account transaction verification", () => {
   it("rejects close confirmation if the token account still exists on-chain", async () => {
     const tokenAccount = await expectedAccount();
     vi.mocked(readSolanaRpc)
-      .mockResolvedValueOnce(
-        finalizedTransaction({
-          programId: TOKEN_2022_PROGRAM_ADDRESS,
-          parsed: {
-            type: "closeAccount",
-            info: {
-              account: tokenAccount,
-              destination: walletAddress,
-              owner: walletAddress
-            }
-          }
-        })
-      )
+      .mockResolvedValueOnce(finalizedTransaction(closeInstruction(tokenAccount)))
       .mockResolvedValueOnce({
         value: { owner: TOKEN_2022_PROGRAM_ADDRESS }
       });
@@ -240,5 +242,10 @@ describe("confidential account transaction verification", () => {
       walletAddress,
       mintAddress
     })).rejects.toThrow("still exists");
+  });
+
+  it("raises a typed error callers can map to a rejection", () => {
+    expect(new ConfidentialAccountVerificationError("confidential_account_not_ready").code)
+      .toBe("confidential_account_not_ready");
   });
 });

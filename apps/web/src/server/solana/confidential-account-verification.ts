@@ -9,14 +9,13 @@ import {
   TOKEN_2022_PROGRAM_ADDRESS
 } from "@solana-program/token-2022";
 import { readSolanaRpc } from "./rpc";
+import { readJsonEncodedTransaction, type JsonEncodedTransaction } from "./transaction-instructions";
 
-type ParsedInstruction = {
-  programId?: unknown;
-  parsed?: {
-    type?: unknown;
-    info?: Record<string, unknown>;
-  };
-};
+// Token-2022 instruction tags: ConfidentialTransferExtension (27) wraps
+// ConfigureAccount (2); CloseAccount is 9.
+const CONFIDENTIAL_TRANSFER_EXTENSION = 27;
+const CONFIGURE_CONFIDENTIAL_ACCOUNT = 2;
+const CLOSE_ACCOUNT = 9;
 
 export class ConfidentialAccountVerificationError extends Error {
   constructor(
@@ -51,76 +50,33 @@ function accountExtensionState(info: Record<string, unknown>, expectedExtension:
 }
 
 
-type ParsedTransaction = {
-  slot?: unknown;
-  transaction?: {
-    signatures?: unknown;
-    message?: {
-      accountKeys?: unknown;
-      instructions?: unknown;
-    };
-  };
-  meta?: {
-    err?: unknown;
-  } | null;
-} | null;
-
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object"
     ? value as Record<string, unknown>
     : null;
 }
 
-function isAddressInAccountKeys(
-  accountKeys: unknown,
-  expected: string
-): boolean {
-  if (!Array.isArray(accountKeys)) return false;
-  return accountKeys.some((entry) => {
-    if (typeof entry === "string") return entry === expected;
-    return object(entry)?.pubkey === expected;
-  });
-}
-
-async function getFinalizedParsedTransaction(
-  signature: string
-): Promise<{
-  instructions: ParsedInstruction[];
-  accountKeys: unknown;
-}> {
-  const transaction = await readSolanaRpc<ParsedTransaction>(
+async function getFinalizedTransaction(signature: string): Promise<JsonEncodedTransaction> {
+  const transaction = await readSolanaRpc<unknown>(
     "getTransaction",
     [
       signature,
+      // The raw `json` encoding, not `jsonParsed`: the decoded Token-2022 shape
+      // depends on the node's parser (the configure instruction names its fields
+      // `account` and `owner`) and an instruction the node cannot decode has no
+      // `parsed` object at all. Raw accounts and data are the same everywhere.
       {
-        encoding: "jsonParsed",
+        encoding: "json",
         commitment: "finalized",
         maxSupportedTransactionVersion: 0
       }
     ]
   );
-  const tx = object(transaction);
-  const meta = object(tx?.meta);
-  const transactionBody = object(tx?.transaction);
-  const message = object(transactionBody?.message);
-  const instructions = message?.instructions;
-  const signatures = transactionBody?.signatures;
-  if (
-    !tx ||
-    !meta ||
-    meta.err !== null ||
-    !Array.isArray(signatures) ||
-    !signatures.includes(signature) ||
-    !message ||
-    !Array.isArray(instructions) ||
-    typeof tx.slot !== "number"
-  ) {
+  const tx = readJsonEncodedTransaction(transaction);
+  if (!tx || !tx.succeeded || !tx.signatures.includes(signature)) {
     throw new Error("The submitted transaction is not finalized successfully.");
   }
-  return {
-    instructions: instructions as ParsedInstruction[],
-    accountKeys: message.accountKeys
-  };
+  return tx;
 }
 
 async function expectedTokenAccount(
@@ -146,19 +102,17 @@ export async function verifyConfidentialAccountSetup(
     input.walletAddress,
     input.mintAddress
   );
-  const transaction = await getFinalizedParsedTransaction(input.signature);
-  const hasSetupInstruction = transaction.instructions.some((instruction) => {
-    const parsed = object(instruction.parsed);
-    const info = object(parsed?.info);
-    return (
-      instruction.programId === TOKEN_2022_PROGRAM_ADDRESS &&
-      parsed?.type === "configureConfidentialTransferAccount" &&
-      info?.token === tokenAccount &&
-      info?.mint === input.mintAddress &&
-      (info?.authority === input.walletAddress || info?.owner === input.walletAddress) &&
-      isAddressInAccountKeys(transaction.accountKeys, input.walletAddress)
-    );
-  });
+  const transaction = await getFinalizedTransaction(input.signature);
+  const hasSetupInstruction = transaction.instructions.some(({ programId, accounts, data }) =>
+    programId === TOKEN_2022_PROGRAM_ADDRESS &&
+    data[0] === CONFIDENTIAL_TRANSFER_EXTENSION &&
+    data[1] === CONFIGURE_CONFIDENTIAL_ACCOUNT &&
+    // [token account, mint, proof context or instructions sysvar, owner, ...]
+    accounts[0] === tokenAccount &&
+    accounts[1] === input.mintAddress &&
+    accounts[3] === input.walletAddress &&
+    transaction.signers.includes(input.walletAddress)
+  );
   if (!hasSetupInstruction) {
     throw new ConfidentialAccountVerificationError(
       "confidential_account_not_ready",
@@ -210,20 +164,16 @@ export async function verifyConfidentialAccountClose(
     input.walletAddress,
     input.mintAddress
   );
-  const transaction = await getFinalizedParsedTransaction(input.signature);
-  const hasCloseInstruction = transaction.instructions.some((instruction) => {
-    const parsed = object(instruction.parsed);
-    const info = object(parsed?.info);
-    return (
-      instruction.programId === TOKEN_2022_PROGRAM_ADDRESS &&
-      parsed?.type === "closeAccount" &&
-      info?.account === tokenAccount &&
-      info?.destination === input.walletAddress &&
-      (info?.owner === input.walletAddress ||
-        info?.authority === input.walletAddress) &&
-      isAddressInAccountKeys(transaction.accountKeys, input.walletAddress)
-    );
-  });
+  const transaction = await getFinalizedTransaction(input.signature);
+  const hasCloseInstruction = transaction.instructions.some(({ programId, accounts, data }) =>
+    programId === TOKEN_2022_PROGRAM_ADDRESS &&
+    data[0] === CLOSE_ACCOUNT &&
+    // [token account, destination for the rent, owner]
+    accounts[0] === tokenAccount &&
+    accounts[1] === input.walletAddress &&
+    accounts[2] === input.walletAddress &&
+    transaction.signers.includes(input.walletAddress)
+  );
   if (!hasCloseInstruction) {
     throw new ConfidentialAccountVerificationError("confidential_account_close_mismatch");
   }
