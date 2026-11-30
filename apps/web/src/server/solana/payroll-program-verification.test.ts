@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { address, getAddressEncoder, getProgramDerivedAddress } from "@solana/kit";
 import { readSolanaRpc } from "./rpc-configured";
+import { PayrollClaimVerificationError } from "./payroll-claim-verification-error";
 import {
   derivePayrollReserveTokenAccount,
   getFinalizedPayrollClaimState,
@@ -139,7 +140,107 @@ function claimStateAccount(
   };
 }
 
-async function recoveryInstruction() {
+const token2022ProgramId = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+const instructionsSysvar = "Sysvar1nstructions1111111111111111111111111";
+const equalityProofContext = "SysvarRent111111111111111111111111111111111";
+const rangeProofContext = "SysvarS1otHashes111111111111111111111111111";
+
+type FixtureInstruction = { programId: string; accounts: string[]; data: Uint8Array };
+
+/**
+ * A `getTransaction` response requested with `encoding: "json"`, which is what a
+ * Solana RPC node returns for the recovery transaction: account keys are plain
+ * strings, instructions reference them by index and carry base58 `data`, the
+ * signers are the first `numRequiredSignatures` static keys, and addresses taken
+ * from lookup tables are listed in `meta.loadedAddresses` after the static keys.
+ */
+function jsonEncodedTransaction(input: {
+  instructions: FixtureInstruction[];
+  signers: number;
+  err?: unknown;
+  loadedWritable?: string[];
+  loadedReadonly?: string[];
+}) {
+  const loadedWritable = input.loadedWritable ?? [];
+  const loadedReadonly = input.loadedReadonly ?? [];
+  const loaded = new Set([...loadedWritable, ...loadedReadonly]);
+  const used = new Set<string>();
+  for (const instruction of input.instructions) {
+    used.add(instruction.programId);
+    instruction.accounts.forEach((account) => used.add(account));
+  }
+  // The fee payer (Gas Tank) and the reserve authority sign, in that order, ahead of every other static key.
+  const staticKeys = [
+    gasTankAddress,
+    reserveAuthorityAddress,
+    ...[...used].filter((key) =>
+      key !== gasTankAddress && key !== reserveAuthorityAddress && !loaded.has(key))
+  ];
+  const keys = [...staticKeys, ...loadedWritable, ...loadedReadonly];
+  const position = (key: string) => {
+    const index = keys.indexOf(key);
+    if (index < 0) throw new Error(`Fixture key is missing: ${key}`);
+    return index;
+  };
+  return {
+    slot: 42,
+    blockTime: 1_764_000_000,
+    version: 0,
+    meta: {
+      err: input.err ?? null,
+      fee: 5000,
+      loadedAddresses: { writable: loadedWritable, readonly: loadedReadonly },
+      innerInstructions: [],
+      logMessages: []
+    },
+    transaction: {
+      signatures: [transactionSignature],
+      message: {
+        header: {
+          numRequiredSignatures: input.signers,
+          numReadonlySignedAccounts: 0,
+          numReadonlyUnsignedAccounts: 3
+        },
+        accountKeys: staticKeys,
+        recentBlockhash: "11111111111111111111111111111111",
+        instructions: input.instructions.map((instruction) => ({
+          programIdIndex: position(instruction.programId),
+          accounts: instruction.accounts.map(position),
+          data: encodeBase58(instruction.data),
+          stackHeight: null
+        })),
+        addressTableLookups: loaded.size > 0
+          ? [{
+            accountKey: "AddressLookupTab1e1111111111111111111111111",
+            writableIndexes: loadedWritable.map((_, index) => index),
+            readonlyIndexes: loadedReadonly.map((_, index) => index)
+          }]
+          : []
+      }
+    }
+  };
+}
+
+type RecoveryFixtureOptions = {
+  reasonCommitment?: string;
+  transferSource?: string;
+  transferDestination?: string;
+  transferContext?: string;
+  recoveryContext?: string;
+  layout?: "transfer-then-recovery" | "gap" | "recovery-then-transfer";
+  signers?: number;
+  err?: unknown;
+  lookupTables?: boolean;
+};
+
+/**
+ * The escrow-to-reserve Token-2022 confidential transfer followed immediately by
+ * `recover_claim`, exactly as the Payroll Program requires. The transfer's raw
+ * accounts are [source, mint, destination, equality context, ciphertext-validity
+ * context, range context, owner]; the recovery binds the ciphertext-validity
+ * context.
+ */
+async function recoveryTransaction(options: RecoveryFixtureOptions = {}) {
   const claim = await claimInstruction();
   const [reserveState] = await getProgramDerivedAddress({
     programAddress: programId,
@@ -149,39 +250,85 @@ async function recoveryInstruction() {
     .update("global:recover_claim")
     .digest()
     .subarray(0, 8);
-  const instructions = [
-    {
-      programId: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
-      accounts: [
-        escrowTokenAccount,
-        mintAddress,
-        reserveTokenAccount,
-        reserveAuthorityAddress,
-        amountCommitmentContext
-      ],
-      data: encodeBase58(new Uint8Array([27, 7]))
-    },
-    {
-      programId,
-      accounts: [
-        contributorAddress,
-        claim.workspaceAddress,
-        reserveState,
-        reserveAuthorityAddress,
-        reserveTokenAccount,
-        mintAddress,
-        claim.claimAddress,
-        escrowTokenAccount,
-        "Sysvar1nstructions1111111111111111111111111",
-        amountCommitmentContext
-      ],
-      data: encodeBase58(Buffer.concat([
-        discriminator,
-        Buffer.from(recoveryReasonCommitment, "hex")
-      ]))
-    }
-  ];
-  return { instructions, claimAddress: claim.claimAddress, workspaceAddress: claim.workspaceAddress };
+  const transfer: FixtureInstruction = {
+    programId: token2022ProgramId,
+    accounts: [
+      options.transferSource ?? escrowTokenAccount,
+      mintAddress,
+      options.transferDestination ?? reserveTokenAccount,
+      equalityProofContext,
+      options.transferContext ?? amountCommitmentContext,
+      rangeProofContext,
+      reserveAuthorityAddress
+    ],
+    // ConfidentialTransferExtension (27), Transfer (7), then the new decryptable
+    // balance and the three proof instruction offsets.
+    data: Uint8Array.from([27, 7, ...new Uint8Array(36).fill(9), 0, 0, 0])
+  };
+  const recovery: FixtureInstruction = {
+    programId,
+    accounts: [
+      contributorAddress,
+      claim.workspaceAddress,
+      reserveState,
+      reserveAuthorityAddress,
+      reserveTokenAccount,
+      mintAddress,
+      claim.claimAddress,
+      escrowTokenAccount,
+      instructionsSysvar,
+      options.recoveryContext ?? amountCommitmentContext
+    ],
+    data: Uint8Array.from(Buffer.concat([
+      discriminator,
+      Buffer.from(options.reasonCommitment ?? recoveryReasonCommitment, "hex")
+    ]))
+  };
+  const memo: FixtureInstruction = {
+    programId: "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+    accounts: [],
+    data: Uint8Array.from([1])
+  };
+  const layout = options.layout ?? "transfer-then-recovery";
+  const instructions = layout === "gap"
+    ? [transfer, memo, recovery]
+    : layout === "recovery-then-transfer" ? [recovery, transfer] : [transfer, recovery];
+  return {
+    claim,
+    response: jsonEncodedTransaction({
+      instructions,
+      signers: options.signers ?? 2,
+      err: options.err,
+      ...(options.lookupTables
+        ? {
+          loadedWritable: [claim.claimAddress],
+          loadedReadonly: [equalityProofContext, amountCommitmentContext, rangeProofContext]
+        }
+        : {})
+    })
+  };
+}
+
+async function recoveryInput(
+  overrides: Partial<Parameters<typeof verifyPayrollRecoveryTransaction>[0]> = {}
+) {
+  const claim = await claimInstruction();
+  return {
+    signature: transactionSignature,
+    authorityAddress,
+    workspaceId,
+    contributorAddress,
+    claimId,
+    claimAddress: claim.claimAddress,
+    allocationCommitment: commitment,
+    amountCommitment,
+    escrowTokenAccount,
+    reserveTokenAccount,
+    mint: mintAddress,
+    reserveAuthorityAddress,
+    recoveryReasonCommitment,
+    ...overrides
+  };
 }
 
 afterEach(() => {
@@ -664,82 +811,82 @@ describe("payroll program transaction verification", () => {
     ).rejects.toThrow("does not match this allocation");
   });
 
-  it("accepts recovery only when the finalized Claim PDA is RECOVERED for the allocation", async () => {
-    const instruction = await recoveryInstruction();
-    const claim = await claimInstruction();
+  it("accepts the recovery transaction as the RPC returns it with encoding json", async () => {
+    const { claim, response } = await recoveryTransaction();
     vi.mocked(readSolanaRpc)
-      .mockResolvedValueOnce({
-        slot: 42,
-        transaction: {
-          signatures: [transactionSignature],
-          message: {
-            accountKeys: [
-              { pubkey: authorityAddress, signer: true },
-              { pubkey: reserveAuthorityAddress, signer: true }
-            ],
-            instructions: instruction.instructions
-          }
-        },
-        meta: { err: null }
-      })
-      .mockResolvedValueOnce(claimStateAccount(await claimInstruction(), { status: 2 }));
+      .mockResolvedValueOnce(response)
+      .mockResolvedValueOnce(claimStateAccount(claim, { status: 2 }));
 
-    await expect(
-      verifyPayrollRecoveryTransaction({
-        signature: transactionSignature,
-        authorityAddress,
-        workspaceId,
-        contributorAddress,
-        claimId,
-        claimAddress: claim.claimAddress,
-        allocationCommitment: commitment,
-        amountCommitment,
-        escrowTokenAccount,
-        reserveTokenAccount,
-        mint: mintAddress,
-        reserveAuthorityAddress,
-        recoveryReasonCommitment
-      })
-    ).resolves.toBeUndefined();
+    await expect(verifyPayrollRecoveryTransaction(await recoveryInput())).resolves.toBeUndefined();
+    // The verifier must request the raw encoding: with jsonParsed a node returns the
+    // Token-2022 confidential transfer as a decoded object without data or accounts.
+    expect(vi.mocked(readSolanaRpc).mock.calls[0]).toEqual([
+      "getTransaction",
+      [transactionSignature, { encoding: "json", commitment: "finalized", maxSupportedTransactionVersion: 0 }]
+    ]);
+  });
+
+  it("resolves accounts that a versioned transaction loads from address lookup tables", async () => {
+    const { claim, response } = await recoveryTransaction({ lookupTables: true });
+    expect(response.meta.loadedAddresses.writable).toEqual([claim.claimAddress]);
+    vi.mocked(readSolanaRpc)
+      .mockResolvedValueOnce(response)
+      .mockResolvedValueOnce(claimStateAccount(claim, { status: 2 }));
+
+    await expect(verifyPayrollRecoveryTransaction(await recoveryInput())).resolves.toBeUndefined();
   });
 
   it("rejects a recovery transaction until the finalized Claim PDA is RECOVERED", async () => {
-    const instruction = await recoveryInstruction();
-    const claim = await claimInstruction();
+    const { claim, response } = await recoveryTransaction();
     vi.mocked(readSolanaRpc)
-      .mockResolvedValueOnce({
-        slot: 42,
-        transaction: {
-          signatures: [transactionSignature],
-          message: {
-            accountKeys: [
-              { pubkey: authorityAddress, signer: true },
-              { pubkey: reserveAuthorityAddress, signer: true }
-            ],
-            instructions: instruction.instructions
-          }
-        },
-        meta: { err: null }
-      })
-      .mockResolvedValueOnce(claimStateAccount(await claimInstruction(), { status: 0 }));
+      .mockResolvedValueOnce(response)
+      .mockResolvedValueOnce(claimStateAccount(claim, { status: 0 }));
 
-    await expect(
-      verifyPayrollRecoveryTransaction({
-        signature: transactionSignature,
-        authorityAddress,
-        workspaceId,
-        contributorAddress,
-        claimId,
-        claimAddress: claim.claimAddress,
-        allocationCommitment: commitment,
-        amountCommitment,
-        escrowTokenAccount,
-        reserveTokenAccount,
-        mint: mintAddress,
-        reserveAuthorityAddress,
-        recoveryReasonCommitment
-      })
-    ).rejects.toThrow("not in the expected RECOVERED state");
+    await expect(verifyPayrollRecoveryTransaction(await recoveryInput()))
+      .rejects.toThrow("not in the expected RECOVERED state");
+  });
+
+  it("treats a response it cannot read as retryable, not as a mismatch", async () => {
+    vi.mocked(readSolanaRpc).mockResolvedValueOnce(null);
+    const unreadable = verifyPayrollRecoveryTransaction(await recoveryInput());
+    await expect(unreadable).rejects.toThrow("could not be read from the cluster");
+    await expect(unreadable).rejects.not.toBeInstanceOf(PayrollClaimVerificationError);
+  });
+
+  it("does not accept the jsonParsed shape, where the confidential transfer has no raw accounts", async () => {
+    vi.mocked(readSolanaRpc).mockResolvedValueOnce({
+      slot: 42,
+      meta: { err: null },
+      transaction: {
+        signatures: [transactionSignature],
+        message: {
+          accountKeys: [
+            { pubkey: gasTankAddress, signer: true, writable: true, source: "transaction" },
+            { pubkey: reserveAuthorityAddress, signer: true, writable: false, source: "transaction" }
+          ],
+          instructions: [{
+            program: "spl-token-2022",
+            programId: token2022ProgramId,
+            parsed: {
+              type: "confidentialTransfer",
+              info: {
+                source: escrowTokenAccount,
+                mint: mintAddress,
+                destination: reserveTokenAccount,
+                equalityProofContextStateAccount: equalityProofContext,
+                ciphertextValidityProofContextStateAccount: amountCommitmentContext,
+                rangeProofContextStateAccount: rangeProofContext,
+                owner: reserveAuthorityAddress
+              }
+            },
+            stackHeight: null
+          }]
+        }
+      }
+    });
+
+    await expect(verifyPayrollRecoveryTransaction(await recoveryInput()))
+      .rejects.toThrow("could not be read from the cluster");
   });
 
   it.each([
@@ -805,43 +952,56 @@ describe("payroll program transaction verification", () => {
     })).rejects.toThrow("The finalized Claim PDA does not match the expected allocation.");
   });
 
-  it("rejects recovery transactions with a different committed reason", async () => {
-    const instruction = await recoveryInstruction();
-    const claim = await claimInstruction();
-    vi.mocked(readSolanaRpc)
-      .mockResolvedValueOnce({
-        slot: 42,
-        transaction: {
-          signatures: [transactionSignature],
-          message: {
-            accountKeys: [
-              { pubkey: authorityAddress, signer: true },
-              { pubkey: reserveAuthorityAddress, signer: true }
-            ],
-            instructions: [instruction]
-          }
-        },
-        meta: { err: null }
-      })
-      .mockResolvedValueOnce(claimStateAccount(claim, { status: 2 }));
+  describe("recovery transactions that do not match the allocation", () => {
+    async function rejectsAsMismatch(
+      options: RecoveryFixtureOptions,
+      message: string,
+      overrides: Partial<Parameters<typeof verifyPayrollRecoveryTransaction>[0]> = {}
+    ) {
+      const { claim, response } = await recoveryTransaction(options);
+      // A rejected transaction never reaches the Claim PDA read, so drop that queued answer.
+      vi.mocked(readSolanaRpc).mockReset();
+      vi.mocked(readSolanaRpc)
+        .mockResolvedValueOnce(response)
+        .mockResolvedValueOnce(claimStateAccount(claim, { status: 2 }));
+      const verification = verifyPayrollRecoveryTransaction(await recoveryInput(overrides));
+      await expect(verification).rejects.toThrow(message);
+      // A readable transaction that does not match is final: callers must not retry it.
+      await expect(verification).rejects.toBeInstanceOf(PayrollClaimVerificationError);
+    }
+    const noExactTransfer = "does not include the exact escrow-to-reserve confidential transfer";
 
-    await expect(
-      verifyPayrollRecoveryTransaction({
-        signature: transactionSignature,
-        authorityAddress,
-        workspaceId,
-        contributorAddress,
-        claimId,
-        claimAddress: claim.claimAddress,
-        allocationCommitment: commitment,
-        amountCommitment,
-        escrowTokenAccount,
-        reserveTokenAccount,
-        mint: mintAddress,
-        reserveAuthorityAddress,
-        recoveryReasonCommitment: "ef".repeat(32)
-      })
-    ).rejects.toThrow("does not include the exact escrow-to-reserve confidential transfer");
+    it("rejects a different committed reason", async () => {
+      await rejectsAsMismatch({}, noExactTransfer, { recoveryReasonCommitment: "ef".repeat(32) });
+    });
+
+    it("rejects a transfer that is not the instruction immediately before recover_claim", async () => {
+      await rejectsAsMismatch({ layout: "gap" }, noExactTransfer);
+      await rejectsAsMismatch({ layout: "recovery-then-transfer" }, noExactTransfer);
+    });
+
+    it("rejects a transfer into a different destination", async () => {
+      await rejectsAsMismatch({ transferDestination: gasTankAddress }, noExactTransfer);
+    });
+
+    it("rejects a transfer out of a different escrow account", async () => {
+      await rejectsAsMismatch({ transferSource: gasTankAddress }, noExactTransfer);
+    });
+
+    it("rejects a recovery bound to a different proof context than the transfer", async () => {
+      await rejectsAsMismatch({ recoveryContext: rangeProofContext }, noExactTransfer);
+    });
+
+    it("rejects a transaction the reserve authority did not sign", async () => {
+      await rejectsAsMismatch({ signers: 1 }, "with the reserve authority signature");
+    });
+
+    it("rejects a transaction that failed on-chain", async () => {
+      await rejectsAsMismatch(
+        { err: { InstructionError: [1, { Custom: 6007 }] } },
+        "not finalized successfully"
+      );
+    });
   });
 });
 

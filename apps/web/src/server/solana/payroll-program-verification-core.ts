@@ -8,6 +8,7 @@ import { findAssociatedTokenPda, TOKEN_2022_PROGRAM_ADDRESS } from "@solana-prog
 import { loadPayloreConfig } from "../config";
 import { PayrollClaimVerificationError } from "./payroll-claim-verification-error";
 import { readSolanaRpc } from "./rpc-configured";
+import { readJsonEncodedTransaction } from "./transaction-instructions";
 
 const BASE58_ALPHABET =
   "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -527,35 +528,36 @@ export async function verifyPayrollRecoveryTransaction(input: {
     ]
   });
 
-  const transaction = await readSolanaRpc<ParsedTransaction>(
+  const transaction = await readSolanaRpc<unknown>(
     "getTransaction",
     [
       input.signature,
       {
-        encoding: "jsonParsed",
+        // The raw `json` encoding is required here. With `jsonParsed` the node
+        // replaces the Token-2022 confidential transfer with a decoded object
+        // that carries no `data` or `accounts`, so the exact escrow-to-reserve
+        // transfer could never be matched and a valid recovery was rejected.
+        encoding: "json",
         commitment: "finalized",
         maxSupportedTransactionVersion: 0
       }
     ]
   );
-  const tx = object(transaction);
-  const meta = object(tx?.meta);
-  const transactionBody = object(tx?.transaction);
-  const message = object(transactionBody?.message);
-  const signatures = transactionBody?.signatures;
-  const accountKeys = message?.accountKeys;
-  const instructions = message?.instructions;
+  const tx = readJsonEncodedTransaction(transaction);
+  if (!tx) {
+    // The node returned nothing usable for a signature already seen as
+    // finalized (for example it has not indexed it yet). Nothing is known to
+    // be wrong, so this stays a retryable error.
+    throw new Error("The finalized recovery transaction could not be read from the cluster.");
+  }
   if (
-    !tx ||
-    !meta ||
-    meta.err !== null ||
-    typeof tx.slot !== "number" ||
-    !Array.isArray(signatures) ||
-    !signatures.includes(input.signature) ||
-    !signedBy(accountKeys, input.reserveAuthorityAddress) ||
-    !Array.isArray(instructions)
+    !tx.succeeded ||
+    !tx.signatures.includes(input.signature) ||
+    !tx.signers.includes(input.reserveAuthorityAddress)
   ) {
-    throw new Error("The recovery transaction is not finalized successfully with the reserve authority signature.");
+    throw new PayrollClaimVerificationError(
+      "The recovery transaction is not finalized successfully with the reserve authority signature."
+    );
   }
 
   const recoverDiscriminator = await instructionDiscriminator("global:recover_claim");
@@ -565,22 +567,13 @@ export async function verifyPayrollRecoveryTransaction(input: {
   let transferContext = "";
   let matchedTransfers = 0;
   let matchedRecoveries = 0;
-  for (const [index, rawInstruction] of instructions.entries()) {
-    const instruction = object(rawInstruction) as ProgramInstruction | null;
-    if (
-      !instruction ||
-      typeof instruction.programId !== "string" ||
-      typeof instruction.data !== "string" ||
-      !Array.isArray(instruction.accounts) ||
-      !instruction.accounts.every((account) => typeof account === "string")
-    ) continue;
-    const accounts = instruction.accounts as string[];
-    const data = decodeBase58(instruction.data);
+  for (const instruction of tx.instructions) {
+    const { index, accounts, data: instructionData } = instruction;
     if (
       instruction.programId === TOKEN_2022_PROGRAM_ADDRESS &&
-      data.length >= 2 &&
-      data[0] === 27 &&
-      data[1] === 7 &&
+      instructionData.length >= 2 &&
+      instructionData[0] === 27 &&
+      instructionData[1] === 7 &&
       accounts.length >= 5 &&
       accounts[0] === input.escrowTokenAccount &&
       accounts[1] === input.mint &&
@@ -592,9 +585,9 @@ export async function verifyPayrollRecoveryTransaction(input: {
     }
     if (
       instruction.programId === programId &&
-      data.length === 40 &&
-      sameBytes(data.subarray(0, 8), recoverDiscriminator) &&
-      sameBytes(data.subarray(8), reasonCommitment) &&
+      instructionData.length === 40 &&
+      sameBytes(instructionData.subarray(0, 8), recoverDiscriminator) &&
+      sameBytes(instructionData.subarray(8), reasonCommitment) &&
       accounts.length === 10 &&
       accounts[0] === input.contributorAddress &&
       accounts[1] === workspace &&
@@ -618,7 +611,9 @@ export async function verifyPayrollRecoveryTransaction(input: {
     recoveryIndex !== transferIndex + 1 ||
     !transferContext
   ) {
-    throw new Error("The finalized recovery transaction does not include the exact escrow-to-reserve confidential transfer atomically bound to this Claim PDA.");
+    throw new PayrollClaimVerificationError(
+      "The finalized recovery transaction does not include the exact escrow-to-reserve confidential transfer atomically bound to this Claim PDA."
+    );
   }
 
   const claimStateDiscriminator = await instructionDiscriminator("account:ClaimState");

@@ -234,6 +234,55 @@ const RECOVER_CLAIM_DISCRIMINATOR = createHash("sha256")
   .subarray(0, 8);
 const TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
+/**
+ * The leading accounts of a Token-2022 confidential `Transfer` in raw instruction
+ * order: source, mint, destination, then the proof accounts.
+ *
+ * A `jsonParsed` response reports this instruction in one of two shapes. When the
+ * node's Token-2022 parser decodes it there is no `data` or `accounts`, only a
+ * `parsed.info` object with named fields. When the parser does not, it is a
+ * partially decoded instruction with raw base58 `data` and an `accounts` list.
+ * Both are accepted. The decoded form is mapped back to raw positions the way the
+ * Agave parser assigns them (the instructions sysvar first when proofs are read
+ * from instruction offsets, then the equality, ciphertext-validity and range
+ * proof accounts), so the binding is checked at the positions the Payroll Program
+ * checks on-chain.
+ */
+function confidentialTransferAccounts(instruction: Record<string, unknown>): string[] | null {
+  if (instruction.programId !== TOKEN_2022_PROGRAM_ID) return null;
+  if (typeof instruction.data === "string") {
+    const data = decodeBase58Instruction(instruction.data);
+    if (!data || data.length < 2 || data[0] !== 27 || data[1] !== 7) return null;
+    const accounts = instruction.accounts;
+    return Array.isArray(accounts) && accounts.every((account) => typeof account === "string")
+      ? accounts as string[]
+      : null;
+  }
+  const parsed = instruction.parsed;
+  if (!parsed || typeof parsed !== "object") return null;
+  const { type, info } = parsed as { type?: unknown; info?: unknown };
+  if (type !== "confidentialTransfer" || !info || typeof info !== "object") return null;
+  const fields = info as Record<string, unknown>;
+  const accounts: string[] = [];
+  for (const name of ["source", "mint", "destination"]) {
+    const value = fields[name];
+    if (typeof value !== "string") return null;
+    accounts.push(value);
+  }
+  for (const name of [
+    "instructionsSysvar",
+    "equalityProofContextStateAccount",
+    "ciphertextValidityProofContextStateAccount",
+    "rangeProofContextStateAccount"
+  ]) {
+    const value = fields[name];
+    if (value === undefined) continue;
+    if (typeof value !== "string") return null;
+    accounts.push(value);
+  }
+  return accounts;
+}
+
 /** Trusts recovery only when the ten-account Anchor instruction is atomically adjacent to its exact escrow-to-reserve transfer. */
 export function findRecoverClaimInstruction(input: {
   transaction: TransactionBindingEnvelope;
@@ -288,12 +337,8 @@ export function findRecoverClaimInstruction(input: {
     if (!prior || typeof prior !== "object") {
       return { kind: "invalid", errorCode: "recover_claim_transfer_not_atomically_bound" };
     }
-    const transfer = prior as Record<string, unknown>;
-    const transferData = typeof transfer.data === "string" ? decodeBase58Instruction(transfer.data) : null;
-    const transferAccounts = Array.isArray(transfer.accounts) ? transfer.accounts : [];
-    const transferIsBound = transfer.programId === TOKEN_2022_PROGRAM_ID &&
-      transferData !== null && transferData.length >= 2 &&
-      transferData[0] === 27 && transferData[1] === 7 &&
+    const transferAccounts = confidentialTransferAccounts(prior as Record<string, unknown>);
+    const transferIsBound = transferAccounts !== null &&
       transferAccounts.length >= 5 &&
       transferAccounts[0] === accounts[7] &&
       transferAccounts[1] === accounts[5] &&

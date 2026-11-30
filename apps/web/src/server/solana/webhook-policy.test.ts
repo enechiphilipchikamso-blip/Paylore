@@ -244,6 +244,107 @@ describe("finalized recovery instruction trust boundary", () => {
     expect(findRecoverClaimInstruction({ transaction, payrollProgramId: programId }))
       .toMatchObject({ kind: "invalid", errorCode: "duplicate_recover_claim_instruction" });
   });
+
+  describe("when the node returns the confidential transfer decoded (jsonParsed)", () => {
+    // For programs it knows, a node replaces the instruction with `parsed` and
+    // drops the raw `data` and `accounts`. This is the shape Token-2022's
+    // confidential transfer has in a real jsonParsed response.
+    const decodedTransfer = (info: Record<string, unknown> = {}, type = "confidentialTransfer") => ({
+      program: "spl-token-2022",
+      programId: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      parsed: {
+        type,
+        info: {
+          source: accounts[7],
+          mint: accounts[5],
+          destination: accounts[4],
+          newSourceDecryptableAvailableBalance: "AAAA",
+          equalityProofInstructionOffset: 0,
+          ciphertextValidityProofInstructionOffset: 0,
+          rangeProofInstructionOffset: 0,
+          equalityProofContextStateAccount: "EqualityContext1111111111111111111111111",
+          ciphertextValidityProofContextStateAccount: accounts[9],
+          rangeProofContextStateAccount: "RangeContext111111111111111111111111111",
+          owner: authority,
+          ...info
+        }
+      },
+      stackHeight: null
+    });
+    const withTransfer = (transfer: Record<string, unknown>) => {
+      const transaction = makeTransaction();
+      return {
+        ...transaction,
+        transaction: {
+          ...transaction.transaction,
+          message: {
+            ...transaction.transaction.message,
+            instructions: [transfer, transaction.transaction.message.instructions[1]]
+          }
+        }
+      };
+    };
+    const bound = { kind: "invalid", errorCode: "recover_claim_transfer_not_atomically_bound" };
+
+    it("accepts the decoded transfer when it is bound to the recovery", () => {
+      expect(findRecoverClaimInstruction({
+        transaction: withTransfer(decodedTransfer()),
+        payrollProgramId: programId
+      })).toMatchObject({ kind: "found", claimAddress: accounts[6], amountCommitmentContext: accounts[9] });
+    });
+
+    it("rejects a decoded transfer into a different destination or out of a different source", () => {
+      for (const info of [{ destination: "Other111111111111111111111111111111111" }, { source: "Other111111111111111111111111111111111" }, { mint: "Other111111111111111111111111111111111" }]) {
+        expect(findRecoverClaimInstruction({
+          transaction: withTransfer(decodedTransfer(info)),
+          payrollProgramId: programId
+        })).toMatchObject(bound);
+      }
+    });
+
+    it("rejects a decoded transfer that uses a different proof context than the recovery", () => {
+      expect(findRecoverClaimInstruction({
+        transaction: withTransfer(decodedTransfer({ ciphertextValidityProofContextStateAccount: "Other111111111111111111111111111111111" })),
+        payrollProgramId: programId
+      })).toMatchObject(bound);
+    });
+
+    it("checks the proof context at the raw account position the Payroll Program checks", () => {
+      // Proofs read from instruction offsets put the instructions sysvar at raw position 3
+      // and shift every proof account after it by one.
+      const sysvar = "Sysvar1nstructions1111111111111111111111111";
+      expect(findRecoverClaimInstruction({
+        transaction: withTransfer(decodedTransfer({
+          equalityProofInstructionOffset: 1,
+          instructionsSysvar: sysvar,
+          equalityProofContextStateAccount: undefined
+        })),
+        payrollProgramId: programId
+      })).toMatchObject({ kind: "found" });
+      // Here the bound context is raw position 5, not 4, so it is not the one the program reads.
+      expect(findRecoverClaimInstruction({
+        transaction: withTransfer(decodedTransfer({
+          rangeProofInstructionOffset: 1,
+          instructionsSysvar: sysvar
+        })),
+        payrollProgramId: programId
+      })).toMatchObject(bound);
+    });
+
+    it("rejects a decoded instruction that is not a confidential transfer, or is not Token-2022", () => {
+      expect(findRecoverClaimInstruction({
+        transaction: withTransfer(decodedTransfer({}, "transferChecked")),
+        payrollProgramId: programId
+      })).toMatchObject(bound);
+      expect(findRecoverClaimInstruction({
+        transaction: withTransfer({
+          ...decodedTransfer(),
+          programId: "Other111111111111111111111111111111111"
+        }),
+        payrollProgramId: programId
+      })).toMatchObject(bound);
+    });
+  });
 });
 
 describe("create_claim webhook instruction parsing", () => {
