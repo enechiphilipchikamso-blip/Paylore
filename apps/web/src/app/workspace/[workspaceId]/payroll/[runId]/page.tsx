@@ -3,6 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getWorkspacePayrollRun, listWorkspaceContributors } from "@paylore/database";
 import { PayrollRunActions } from "../../../../../components/workspace/PayrollRunActions";
+import { PayrollAllocationCard } from "../../../../../components/workspace/PayrollAllocationCard";
 import { PayrollClaimCommitAction } from "../../../../../components/workspace/PayrollClaimCommitAction";
 import { PayrollRecoveryAction } from "../../../../../components/workspace/PayrollRecoveryAction";
 import {
@@ -188,7 +189,7 @@ export default async function PayrollRunDetailPage({
           {payrollRun.allocations.length === 0 ? (
             <p>No allocation records are available.</p>
           ) : (
-            <ul className="payroll-allocations">
+            <ul className="payroll-allocations payroll-allocations--cards">
               {payrollRun.allocations.map((allocation) => {
                 const eligibility = assessPayrollRecoveryEligibility({
                   claimState: allocation.status,
@@ -201,55 +202,73 @@ export default async function PayrollRunDetailPage({
                 const allocationStatus = eligibility.state === "funding_hold"
                   ? { label: "Escrow funding hold", tone: "partial" as const }
                   : statusView(ALLOCATION_STATUS, allocation.status);
+                // Allocations that need the administrator (a recovery to reconcile, a funding hold) and
+                // a run with a single allocation start open; the rest open from their header.
+                const startsOpen = payrollRun.allocations.length === 1 ||
+                  eligibility.state === "reconcile" || eligibility.state === "funding_hold";
                 return (
-                  <li className="payroll-allocation" id={`allocation-${allocation.id}`} key={allocation.id}>
-                    <div className="payroll-allocation__header">
-                      <div className="payroll-allocation__who">
-                        <strong>{contributorNames.get(allocation.contributorId) ?? "Contributor"}</strong>
-                        {allocation.contributorWalletAddress ? (
-                          <code title={allocation.contributorWalletAddress}>{shortReference(allocation.contributorWalletAddress)}</code>
-                        ) : null}
-                      </div>
-                      <span className="reserve-amount__value financial-value">{formatUsdc(allocation.amountBaseUnits)} USDC</span>
-                      <span className="payroll-status" data-tone={allocationStatus.tone}>{allocationStatus.label}</span>
-                    </div>
-                    <dl className="reserve-facts">
-                      <div>
-                        <dt>Claim PDA</dt>
-                        <dd>{allocation.claimAddress ? <code title={allocation.claimAddress}>{allocation.claimAddress}</code> : "Not created"}</dd>
-                      </div>
-                      <div>
-                        <dt>Transaction</dt>
-                        <dd>{allocation.transactionSignature ? <code title={allocation.transactionSignature}>{shortReference(allocation.transactionSignature)}</code> : "Not submitted"}</dd>
-                      </div>
-                      {isAdmin ? (
-                        <div className="reserve-facts__wide">
-                          <dt>Recovery</dt>
-                          <dd>
-                            {canRecover ? (
-                              <PayrollRecoveryAction
-                                workspaceId={workspaceId}
-                                runId={payrollRun.run.id}
-                                allocationId={allocation.id}
-                                claimId={allocation.claimId}
-                                claimAddress={allocation.claimAddress ?? ""}
-                                contributorAddress={allocation.contributorWalletAddress}
-                                walletAddress={context.session.walletAddress}
-                                programId={payrollProgramId}
-                                canRecover={canRecover}
-                              />
-                            ) : eligibility.state === "funding_hold" ? (
-                              <>
-                                {eligibility.label}{" "}
-                                <Link href={`/workspace/${workspaceId}/recovery/${payrollRun.run.id}/${allocation.id}`}>
-                                  Check funding
-                                </Link>
-                              </>
-                            ) : eligibility.label}
-                          </dd>
+                  <li key={allocation.id}>
+                    <PayrollAllocationCard
+                      id={`allocation-${allocation.id}`}
+                      defaultOpen={startsOpen}
+                      header={
+                        <>
+                          <span className="payroll-allocation-card__who">
+                            <strong>{contributorNames.get(allocation.contributorId) ?? "Contributor"}</strong>
+                            {allocation.contributorWalletAddress ? (
+                              <code title={allocation.contributorWalletAddress}>{shortReference(allocation.contributorWalletAddress)}</code>
+                            ) : null}
+                          </span>
+                          <span className="reserve-amount__value financial-value">{formatUsdc(allocation.amountBaseUnits)} USDC</span>
+                          <span className="payroll-status" data-tone={allocationStatus.tone}>{allocationStatus.label}</span>
+                        </>
+                      }
+                    >
+                      <dl className="reserve-facts">
+                        <div>
+                          <dt>Claim PDA</dt>
+                          <dd>{allocation.claimAddress ? <code title={allocation.claimAddress}>{allocation.claimAddress}</code> : "Not created"}</dd>
                         </div>
+                        <div>
+                          <dt>Transaction</dt>
+                          <dd>{allocation.transactionSignature ? <code title={allocation.transactionSignature}>{shortReference(allocation.transactionSignature)}</code> : "Not submitted"}</dd>
+                        </div>
+                        {isAdmin ? (
+                          <div className="reserve-facts__wide">
+                            <dt>Recovery</dt>
+                            <dd>
+                              {canRecover ? (
+                                <PayrollRecoveryAction
+                                  workspaceId={workspaceId}
+                                  runId={payrollRun.run.id}
+                                  allocationId={allocation.id}
+                                  claimId={allocation.claimId}
+                                  claimAddress={allocation.claimAddress ?? ""}
+                                  contributorAddress={allocation.contributorWalletAddress}
+                                  walletAddress={context.session.walletAddress}
+                                  programId={payrollProgramId}
+                                  canRecover={canRecover}
+                                />
+                              ) : eligibility.state === "funding_hold" ? (
+                                <>
+                                  {eligibility.label}{" "}
+                                  <Link href={`/workspace/${workspaceId}/recovery/${payrollRun.run.id}/${allocation.id}`}>
+                                    Check funding
+                                  </Link>
+                                </>
+                              ) : eligibility.label}
+                            </dd>
+                          </div>
+                        ) : null}
+                      </dl>
+                      {isAdmin && allocation.claimAddress ? (
+                        <p className="payroll-allocation-card__detail">
+                          <Link href={`/workspace/${workspaceId}/recovery/${payrollRun.run.id}/${allocation.id}`}>
+                            Open allocation detail
+                          </Link>
+                        </p>
                       ) : null}
-                    </dl>
+                    </PayrollAllocationCard>
                   </li>
                 );
               })}

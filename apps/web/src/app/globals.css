@@ -3514,3 +3514,102 @@ button[aria-busy="true"]::before {
     justify-items: start;
   }
 }
+
+/* Payroll allocation cards: the whole header is the control that opens the card. */
+.payroll-allocation-card {
+  min-width: 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+
+.payroll-allocation-card[open] {
+  border-color: var(--color-border-strong);
+}
+
+.payroll-allocation-card:target {
+  border-color: var(--color-focus);
+}
+
+.payroll-allocation-card__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto 1.5rem;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 3.5rem;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  list-style: none;
+}
+
+.payroll-allocation-card__head::-webkit-details-marker {
+  display: none;
+}
+
+.payroll-allocation-card__head:hover {
+  background: var(--color-surface-muted);
+}
+
+.payroll-allocation-card[open] > .payroll-allocation-card__head {
+  border-bottom: 1px solid var(--color-border);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.payroll-allocation-card__who {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-1);
+}
+
+.payroll-allocation-card__who code,
+.payroll-allocation-card__body code {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.payroll-allocation-card__toggle::before {
+  display: block;
+  color: var(--color-text-muted);
+  content: "⌄";
+  text-align: center;
+}
+
+.payroll-allocation-card[open] .payroll-allocation-card__toggle::before {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .payroll-allocation-card__toggle::before {
+    transition: transform 120ms ease;
+  }
+}
+
+.payroll-allocation-card__body {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+
+.payroll-allocation-card__detail {
+  margin: 0;
+}
+
+@media (max-width: 42rem) {
+  .payroll-allocation-card__head {
+    grid-template-columns: minmax(0, 1fr) 1.5rem;
+  }
+
+  .payroll-allocation-card__head > :not(.payroll-allocation-card__toggle) {
+    grid-column: 1;
+    justify-self: start;
+  }
+
+  .payroll-allocation-card__toggle {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
