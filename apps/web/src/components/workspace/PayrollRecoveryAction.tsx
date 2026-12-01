@@ -25,7 +25,8 @@ const RECOVERY_OUTCOME_UNKNOWN_CODES: ReadonlySet<string> = new Set([
   "payroll_recovery_submission_failed",
   "confidential_recovery_submission_failed",
   "payroll_recovery_balance_snapshot_missing",
-  "payroll_recovery_reconciliation_conflict"
+  "payroll_recovery_reconciliation_conflict",
+  "payroll_recovery_transaction_unverified"
 ]);
 
 const RECOVERY_REASON_VALUES: ReadonlySet<string> = new Set(

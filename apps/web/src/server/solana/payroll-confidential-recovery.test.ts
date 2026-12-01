@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { releasePayrollRecoveryAttempt, resetFailedPayrollRecoveryAttempt } from "@paylore/database";
 import { recoverPayrollAllocation } from "./payroll-confidential-recovery";
+import { PayrollClaimVerificationError } from "./payroll-claim-verification-error";
+import { verifyPayrollRecoveryTransaction } from "./payroll-program-verification";
+import { withRequestFinalityBudget } from "./request-finality-budget";
 
 const h = vi.hoisted(() => ({
   tokenProgram: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
@@ -29,6 +33,8 @@ const h = vi.hoisted(() => ({
   recoveryPlan: null as any,
   sentSignatures: [] as string[],
   transferExecuted: false,
+  /** How many recovery transfers were sent; a confirmation must never send another. */
+  recoveryTransfers: 0,
   contextsClosed: false,
   zeroContexts: false,
   sourceBefore: "2000",
@@ -41,6 +47,10 @@ const h = vi.hoisted(() => ({
   proofSignatures: [] as unknown[],
   clearedProofs: [] as unknown[],
   recoveryRecords: [] as unknown[],
+  /** Signatures the cluster has no record of (never landed, or dropped). */
+  unseenSignatures: new Set<string>(),
+  /** Signatures the cluster has seen but not finalized. */
+  pendingSignatures: new Set<string>(),
   currentStep: "other"
 }));
 
@@ -106,12 +116,14 @@ function reset(): void {
       recoverySourceAvailableBefore: null,
       recoverySourceAvailableAfter: null,
       recoveryDestinationAvailableBefore: null,
-      recoveryDestinationAvailableAfter: null
+      recoveryDestinationAvailableAfter: null,
+      updatedAt: new Date()
     },
     currentPlan: null,
     recoveryPlan: null,
     sentSignatures: [],
     transferExecuted: false,
+    recoveryTransfers: 0,
     contextsClosed: false,
     zeroContexts: false,
     sourceBefore: "2000",
@@ -124,6 +136,8 @@ function reset(): void {
     proofSignatures: [],
     clearedProofs: [],
     recoveryRecords: [],
+    unseenSignatures: new Set<string>(),
+    pendingSignatures: new Set<string>(),
     currentStep: "other"
   });
   h.payroll = {
@@ -147,7 +161,10 @@ vi.mock("@solana/kit", () => ({
     getBalance: () => ({ send: async () => ({ value: 1_000_000_000n }) }),
     getSignatureStatuses: (signatures: string[]) => ({
       send: async () => ({
-        value: signatures.map(() => ({ confirmationStatus: "finalized", err: null }))
+        value: signatures.map((signature) => h.unseenSignatures.has(signature) ? null : ({
+          confirmationStatus: h.pendingSignatures.has(signature) ? "confirmed" : "finalized",
+          err: null
+        }))
       })
     }),
     getLatestBlockhash: () => ({
@@ -162,6 +179,7 @@ vi.mock("@solana/kit", () => ({
         if (step === "close_context") h.contextsClosed = true;
         if (step === "recovery") {
           h.transferExecuted = true;
+          h.recoveryTransfers += 1;
           h.recoveryPlan = h.currentPlan;
         }
         return signature;
@@ -330,10 +348,13 @@ vi.mock("@paylore/database", () => ({
   getWorkspaceReserve: vi.fn(async () => ({ address: h.reserve })),
   getWorkspaceGasTank: vi.fn(async () => ({ address: h.reserve })),
   getPayrollClaimEscrow: vi.fn(async () => h.escrow),
-  beginPayrollRecoveryAttempt: vi.fn(async (_db: unknown, input: unknown) => {
+  beginPayrollRecoveryAttempt: vi.fn(async (_db: unknown, input: any) => {
     h.beginCalls.push(input);
     h.allocation.status = "recovery_pending";
     h.escrow.status = "recovery_pending";
+    // The attempt records its reason, which a later confirmation resumes with.
+    h.escrow.recoveryReason = input.reason;
+    h.escrow.recoveryReasonNote = input.reasonNote;
     return { status: "started" };
   }),
   setPayrollClaimEscrowRecoveryBalanceSnapshot: vi.fn(async (_db: unknown, input: any) => {
@@ -528,5 +549,166 @@ describe("confidential payroll recovery orchestration", () => {
     });
     expect(h.sentSignatures).toHaveLength(0);
     expect(h.beginCalls).toHaveLength(0);
+  });
+});
+
+describe("a recovery that is already on the network", () => {
+  const submitted = "recovery-signature-2";
+  const longAgo = () => new Date(Date.now() - 10 * 60 * 1000);
+
+  /** A first request sent the recovery and recorded its signature, then its answer was lost. */
+  function recordSubmittedRecovery(signature: string = submitted) {
+    h.allocation.status = "recovery_pending";
+    h.escrow.status = "recovery_pending";
+    h.escrow.recoverySignature = signature;
+    h.escrow.recoveryReason = "payroll_correction";
+    h.escrow.recoverySourceAvailableBefore = "2000";
+    h.escrow.recoveryDestinationAvailableBefore = "5000";
+  }
+
+  it("reconciles a second confirmation from the recorded signature without a second transfer", async () => {
+    recordSubmittedRecovery();
+    h.transferExecuted = true;
+
+    const result = await recoverPayrollAllocation({} as any, input);
+
+    expect(result).toMatchObject({ status: "recovered", signature: submitted });
+    expect(h.recoveryTransfers).toBe(0);
+    expect(h.sentSignatures).toHaveLength(0);
+    expect(h.recoveryRecords).toHaveLength(1);
+    expect(h.recoveryRecords[0]).toMatchObject({ signature: submitted, sourceAvailableAfter: "750", reserveAvailableAfter: "6250" });
+  });
+
+  it("answers a recovery the verifier says is not the exact recovery with a terminal 409, never as unknown", async () => {
+    recordSubmittedRecovery();
+    h.transferExecuted = true;
+    vi.mocked(verifyPayrollRecoveryTransaction).mockRejectedValueOnce(new PayrollClaimVerificationError(
+      "The finalized recovery transaction does not include the exact escrow-to-reserve confidential transfer atomically bound to this Claim PDA."
+    ));
+
+    await expect(recoverPayrollAllocation({} as any, input)).rejects.toMatchObject({
+      code: "payroll_recovery_transaction_unverified",
+      statusCode: 409
+    });
+    // Value may have moved: nothing is recorded, released or reset, and nothing is sent again.
+    expect(h.recoveryRecords).toHaveLength(0);
+    expect(h.sentSignatures).toHaveLength(0);
+    expect(h.escrow.recoverySignature).toBe(submitted);
+    expect(releasePayrollRecoveryAttempt).not.toHaveBeenCalled();
+    expect(resetFailedPayrollRecoveryAttempt).not.toHaveBeenCalled();
+  });
+
+  it("shows the same terminal answer on the first request instead of a pending one", async () => {
+    vi.mocked(verifyPayrollRecoveryTransaction).mockRejectedValueOnce(new PayrollClaimVerificationError(
+      "The finalized recovery transaction does not include the exact escrow-to-reserve confidential transfer atomically bound to this Claim PDA."
+    ));
+
+    await expect(recoverPayrollAllocation({} as any, input)).rejects.toMatchObject({
+      code: "payroll_recovery_transaction_unverified",
+      statusCode: 409
+    });
+    expect(h.transferExecuted).toBe(true);
+    expect(h.escrow.recoverySignature).toBe(submitted);
+    expect(h.recoveryRecords).toHaveLength(0);
+    expect(releasePayrollRecoveryAttempt).not.toHaveBeenCalled();
+    expect(resetFailedPayrollRecoveryAttempt).not.toHaveBeenCalled();
+  });
+
+  it("leaves a transaction the verifier could not read as a retryable failure, not a mismatch", async () => {
+    recordSubmittedRecovery();
+    h.transferExecuted = true;
+    const unreadable = new Error("The finalized recovery transaction could not be read from the cluster.");
+    vi.mocked(verifyPayrollRecoveryTransaction).mockRejectedValueOnce(unreadable);
+
+    await expect(recoverPayrollAllocation({} as any, input)).rejects.toBe(unreadable);
+    expect(h.recoveryRecords).toHaveLength(0);
+    expect(resetFailedPayrollRecoveryAttempt).not.toHaveBeenCalled();
+  });
+
+  describe("when the network never saw the recorded signature", () => {
+    const dropped = "dropped-recovery-signature";
+
+    it("rolls the attempt back for a retry once the signature is old enough to be dropped and nothing moved", async () => {
+      recordSubmittedRecovery(dropped);
+      h.unseenSignatures.add(dropped);
+      h.escrow.updatedAt = longAgo();
+
+      const result = await recoverPayrollAllocation({} as any, input);
+
+      expect(result).toMatchObject({ status: "retry_ready", signature: dropped });
+      expect(resetFailedPayrollRecoveryAttempt).toHaveBeenCalledTimes(1);
+      expect(h.sentSignatures).toHaveLength(0);
+      expect(h.recoveryRecords).toHaveLength(0);
+    });
+
+    it("keeps waiting while the unseen signature is still young", async () => {
+      recordSubmittedRecovery(dropped);
+      h.unseenSignatures.add(dropped);
+      h.escrow.updatedAt = new Date();
+
+      const result = await withRequestFinalityBudget(() => recoverPayrollAllocation({} as any, input), 0);
+
+      expect(result).toMatchObject({ status: "pending", signature: dropped, phase: "recovery" });
+      expect(resetFailedPayrollRecoveryAttempt).not.toHaveBeenCalled();
+    });
+
+    it("never rolls back when the balances show the recovery did land", async () => {
+      recordSubmittedRecovery(dropped);
+      h.unseenSignatures.add(dropped);
+      h.escrow.updatedAt = longAgo();
+      h.transferExecuted = true;
+
+      const result = await recoverPayrollAllocation({} as any, input);
+
+      expect(result).toMatchObject({ status: "pending", signature: dropped, phase: "recovery" });
+      expect(resetFailedPayrollRecoveryAttempt).not.toHaveBeenCalled();
+      expect(h.recoveryRecords).toHaveLength(0);
+    });
+
+    it("never calls a signature the escrow did not record dropped", async () => {
+      const foreign = "client-supplied-signature";
+      h.allocation.status = "recovery_pending";
+      h.escrow.status = "recovery_pending";
+      h.escrow.recoveryReason = "payroll_correction";
+      h.escrow.updatedAt = longAgo();
+      h.unseenSignatures.add(foreign);
+
+      const result = await withRequestFinalityBudget(() => recoverPayrollAllocation({} as any, {
+        ...input, signature: foreign, phase: "proof_setup"
+      }), 0);
+
+      expect(result).toMatchObject({ status: "pending", signature: foreign, phase: "proof_setup" });
+      expect(releasePayrollRecoveryAttempt).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("within one request's finality budget", () => {
+    it("still recognises an already finalized recovery when the budget is spent", async () => {
+      recordSubmittedRecovery();
+      h.transferExecuted = true;
+
+      const result = await withRequestFinalityBudget(() => recoverPayrollAllocation({} as any, input), 0);
+
+      expect(result).toMatchObject({ status: "recovered", signature: submitted });
+    });
+
+    it("returns the sent recovery as pending instead of waiting past the budget, then finishes it on the next confirmation", async () => {
+      h.pendingSignatures.add(submitted);
+
+      const first = await withRequestFinalityBudget(() => recoverPayrollAllocation({} as any, input), 0);
+
+      expect(first).toMatchObject({ status: "pending", signature: submitted, phase: "recovery" });
+      expect(h.escrow.recoverySignature).toBe(submitted);
+      expect(h.recoveryRecords).toHaveLength(0);
+      expect(h.recoveryTransfers).toBe(1);
+
+      h.pendingSignatures.clear();
+      const second = await recoverPayrollAllocation({} as any, input);
+
+      expect(second).toMatchObject({ status: "recovered", signature: submitted });
+      // The confirmation reconciled the transfer that was already sent: no second one.
+      expect(h.recoveryTransfers).toBe(1);
+      expect(h.recoveryRecords).toHaveLength(1);
+    });
   });
 });

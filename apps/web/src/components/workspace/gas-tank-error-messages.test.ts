@@ -29,6 +29,7 @@ describe("Gas Tank error messages", () => {
       "settlement_transaction_not_finalized",
       "payroll_recovery_submission_failed",
       "payroll_recovery_reconciliation_conflict",
+      "payroll_recovery_transaction_unverified",
       "recovery_escrow_available_balance_insufficient",
       "confidential_recovery_submission_failed",
       "workspace_busy"

@@ -242,6 +242,8 @@ const GAS_TANK_ERROR_MESSAGES: Record<string, string> = {
     "The recovery transfer finalized, but the balances recorded before it are missing, so Paylore cannot confirm the value moved. Do not recover again; contact support.",
   payroll_recovery_reconciliation_conflict:
     "The recovery transfer finalized, but Paylore could not match it to this allocation. Do not recover again; contact support.",
+  payroll_recovery_transaction_unverified:
+    "Paylore found a recovery transaction for this allocation on the network, but it is not the exact recovery for this Claim, so it was not recorded. Do not recover again; contact support.",
   payroll_recovery_submission_failed:
     "The recovery request hit an unexpected server error, so its final result is not known. Refresh the recovery status before doing anything else.",
   payroll_recovery_status_unavailable:

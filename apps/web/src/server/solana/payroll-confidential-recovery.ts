@@ -37,16 +37,21 @@ import {
 } from "./payroll-program-verification";
 import { derivePayrollAmountCommitmentMaterial } from "./payroll-amount-commitment";
 import {
-  classifyTransactionFinality, getProofContextAddresses
+  classifyPersistedSignature, getProofContextAddresses
 } from "./payroll-confidential-settlement-policy";
+import { PayrollClaimVerificationError } from "./payroll-claim-verification-error";
 import { closeProofContexts, proofContextsReady } from "./proof-context-accounts";
 import { executeTransactionPlanSequentially } from "./sequential-plan-execution";
 import { configuredRpcEndpoint } from "./rpc-configured";
+import { remainingFinalityMs, withRequestFinalityBudget } from "./request-finality-budget";
 
-// Synchronous Netlify functions stop at 60 seconds. Waiting longer would let
-// the platform cut the response off; a slower finality is returned as the
-// existing resumable "pending" state and continued from its persisted signature.
-const FINALITY_TIMEOUT_MS = 40_000;
+// Synchronous Netlify functions stop at 60 seconds. Every finality wait in a
+// request draws on one shared budget (see request-finality-budget.ts), so a
+// slower finality is returned as the existing resumable "pending" state and
+// continued from its persisted signature instead of the platform cutting the
+// response off.
+/** Raised when a recovery transaction finalized but is not the exact recovery for its Claim. */
+const RECOVERY_UNVERIFIED_CODE = "payroll_recovery_transaction_unverified";
 const INSTRUCTIONS_SYSVAR = address("Sysvar1nstructions1111111111111111111111111");
 const encoder = new TextEncoder();
 
@@ -102,22 +107,45 @@ function assertConfidentialAccount(token: Token, owner: string, mint: string, co
 function rpcEndpoint(): string {
   return configuredRpcEndpoint();
 }
+/**
+ * Waits for a signature to finalize within what is left of the request's finality
+ * budget. The signature is always checked at least once, so one that already
+ * finalized is never reported pending just because the budget is spent.
+ * `recordedAt` is when the signature was persisted: one the cluster has no record
+ * of, long after its blockhash expired, was dropped and can never land, so it is
+ * reported as failed (callers only roll back when the chain state proves nothing
+ * moved).
+ */
 async function waitForFinality(
   rpc: ReturnType<typeof createSolanaRpc>,
-  signature: Signature
+  signature: Signature,
+  recordedAt?: Date | null
 ): Promise<"finalized" | "failed" | "pending"> {
-  const deadline = Date.now() + FINALITY_TIMEOUT_MS;
-  while (Date.now() < deadline) {
+  const deadline = Date.now() + remainingFinalityMs();
+  for (;;) {
     try {
       const value = (await rpc.getSignatureStatuses([signature], { searchTransactionHistory: true }).send()).value[0];
-      const finality = classifyTransactionFinality(value);
-      if (finality !== "pending") return finality;
+      const state = classifyPersistedSignature(value, recordedAt);
+      if (state !== "pending") return state === "dropped" ? "failed" : state;
     } catch {
       // A temporary RPC failure is not a transaction failure.
     }
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return "pending";
+    await new Promise((resolve) => setTimeout(resolve, Math.min(1_000, remaining)));
   }
-  return "pending";
+}
+type PayrollClaimEscrowRow = NonNullable<Awaited<ReturnType<typeof getPayrollClaimEscrow>>>;
+/**
+ * When the escrow recorded this signature, so a dropped one can be told from a slow
+ * one: the row's last write is never older than a signature it holds. A signature
+ * the escrow never recorded (one a client sent back) gets no time, so it is never
+ * judged dropped.
+ */
+function recordedAtOf(escrow: PayrollClaimEscrowRow, signature: string): Date | null {
+  const recorded = signature === escrow.recoverySignature || signature === escrow.recoveryApplySignature ||
+    (escrow.recoveryContextSignatures ?? []).includes(signature);
+  return recorded ? escrow.updatedAt : null;
 }
 async function executePlan(
   rpc: ReturnType<typeof createSolanaRpc>,
@@ -141,7 +169,7 @@ async function executePlan(
   // Steps run in plan order (create a proof account, then verify into it) and the
   // whole plan is settled to finality before this returns; see the runner.
   return executeTransactionPlanSequentially({
-    rpc, plan: planned, timeoutMs: FINALITY_TIMEOUT_MS, onSubmitted: submitted,
+    rpc, plan: planned, timeoutMs: remainingFinalityMs(), onSubmitted: submitted,
     prepare: async (message) => {
       const signed = await partiallySignTransactionMessageWithSigners(
         addSignersToTransactionMessage([feePayer, ...additionalSigners], message)
@@ -240,18 +268,27 @@ function recoveryReasonCommitment(reason: string, note: string | null): string {
     .digest("hex");
 }
 
-export async function recoverPayrollAllocation(
+type RecoverPayrollAllocationInput = {
+  workspaceId: string;
+  runId: string;
+  allocationId: string;
+  actorUserId: string;
+  reason: "incorrect_allocation" | "contributor_left_before_claim" | "payroll_correction" | "other";
+  note: string | null;
+  signature?: string | null;
+  phase?: RecoveryPhase | null;
+};
+
+export function recoverPayrollAllocation(
   db: Database,
-  input: {
-    workspaceId: string;
-    runId: string;
-    allocationId: string;
-    actorUserId: string;
-    reason: "incorrect_allocation" | "contributor_left_before_claim" | "payroll_correction" | "other";
-    note: string | null;
-    signature?: string | null;
-    phase?: RecoveryPhase | null;
-  }
+  input: RecoverPayrollAllocationInput
+): Promise<PayrollConfidentialRecoveryResult> {
+  return withRequestFinalityBudget(() => recoverPayrollAllocationWithinBudget(db, input));
+}
+
+async function recoverPayrollAllocationWithinBudget(
+  db: Database,
+  input: RecoverPayrollAllocationInput
 ): Promise<PayrollConfidentialRecoveryResult> {
   if (input.reason === "other" && !input.note?.trim()) {
     throw new PayrollConfidentialRecoveryError("payroll_recovery_reason_required", 400);
@@ -345,7 +382,7 @@ export async function recoverPayrollAllocation(
     }
 
     if (input.signature && input.phase === "reserve_balance_apply") {
-      const finality = await waitForFinality(rpc, input.signature as Signature);
+      const finality = await waitForFinality(rpc, input.signature as Signature, recordedAtOf(escrow, input.signature));
       if (finality === "pending") return { status: "pending", signature: input.signature, phase: "reserve_balance_apply" };
       if (finality === "failed") {
         await clearPayrollClaimEscrowRecoveryApplySignature(db, {
@@ -357,7 +394,7 @@ export async function recoverPayrollAllocation(
         workspaceId: input.workspaceId, allocationId: input.allocationId, signature: input.signature
       });
     } else if (input.signature && input.phase === "proof_setup") {
-      const finality = await waitForFinality(rpc, input.signature as Signature);
+      const finality = await waitForFinality(rpc, input.signature as Signature, recordedAtOf(escrow, input.signature));
       if (finality === "pending") return { status: "pending", signature: input.signature, phase: "proof_setup" };
       if (!await cleanupRecoveryProofContexts(db, rpc, signer, gasSigner, {
         workspaceId: input.workspaceId, allocationId: input.allocationId,
@@ -560,6 +597,11 @@ export async function recoverPayrollAllocation(
           escrowTokenAddress: escrow.tokenAccountAddress
         }, signature);
       } catch (error) {
+        // The recovery finalized but is not the exact recovery for this Claim. That is a
+        // final answer, not a pending one: show it now. The signature stays recorded.
+        if (error instanceof PayrollConfidentialRecoveryError && error.code === RECOVERY_UNVERIFIED_CODE) {
+          throw error;
+        }
         if (!(error instanceof PayrollConfidentialRecoveryError)) {
           logServerFailure("payroll_recovery_attempt_failed", error, {
             workspaceId: input.workspaceId,
@@ -617,7 +659,7 @@ async function reconcileSubmittedRecovery(
 ): Promise<PayrollConfidentialRecoveryResult> {
   const signature = providedSignature ?? input.signature ?? context.escrow.recoverySignature;
   if (!signature) return { status: "pending" };
-  const finality = await waitForFinality(rpc, signature as Signature);
+  const finality = await waitForFinality(rpc, signature as Signature, recordedAtOf(context.escrow, signature));
   if (finality === "pending") return { status: "pending", signature, phase: "recovery" };
 
   const sourceBefore = context.escrow.recoverySourceAvailableBefore;
@@ -660,21 +702,34 @@ async function reconcileSubmittedRecovery(
       return { status: "pending", signature, phase: "recovery", warning: "proof_context_cleanup_pending" };
     }
 
-    await verifyPayrollRecoveryTransaction({
-      signature,
-      authorityAddress: context.evidence.authorityAddress,
-      reserveAuthorityAddress: signer.address,
-      workspaceId: input.workspaceId,
-      contributorAddress: context.allocation.contributorWalletAddress,
-      claimId: context.allocation.claimId,
-      claimAddress: context.allocation.claimAddress!,
-      allocationCommitment: context.evidence.allocationCommitment,
-      amountCommitment: context.allocation.amountCommitment!,
-      escrowTokenAccount: context.escrowTokenAddress,
-      reserveTokenAccount: context.reserveTokenAddress,
-      mint: context.mint,
-      recoveryReasonCommitment: recoveryReasonCommitment(input.reason, input.reason === "other" ? input.note : null)
-    });
+    try {
+      await verifyPayrollRecoveryTransaction({
+        signature,
+        authorityAddress: context.evidence.authorityAddress,
+        reserveAuthorityAddress: signer.address,
+        workspaceId: input.workspaceId,
+        contributorAddress: context.allocation.contributorWalletAddress,
+        claimId: context.allocation.claimId,
+        claimAddress: context.allocation.claimAddress!,
+        allocationCommitment: context.evidence.allocationCommitment,
+        amountCommitment: context.allocation.amountCommitment!,
+        escrowTokenAccount: context.escrowTokenAddress,
+        reserveTokenAccount: context.reserveTokenAddress,
+        mint: context.mint,
+        recoveryReasonCommitment: recoveryReasonCommitment(input.reason, input.reason === "other" ? input.note : null)
+      });
+    } catch (error) {
+      // A finalized transaction the verifier read but that is not the exact recovery for this
+      // Claim is final: retrying cannot change it. The signature stays recorded because value
+      // may have moved, and the admin gets a terminal answer instead of a retryable server error.
+      if (error instanceof PayrollClaimVerificationError) {
+        logServerFailure("payroll_recovery_transaction_unverified", error, {
+          workspaceId: input.workspaceId, allocationId: input.allocationId, signature
+        });
+        throw new PayrollConfidentialRecoveryError(RECOVERY_UNVERIFIED_CODE, 409);
+      }
+      throw error;
+    }
     if (!await attachPayrollClaimEscrowRecoverySignature(db, {
       workspaceId: input.workspaceId, allocationId: input.allocationId, signature
     })) return { status: "pending", signature, phase: "recovery" };
@@ -682,7 +737,9 @@ async function reconcileSubmittedRecovery(
     let escrow = await getPayrollClaimEscrow(db, input.workspaceId, input.allocationId);
     if (!escrow) throw new PayrollConfidentialRecoveryError("payroll_claim_escrow_not_found", 409);
     if (escrow.recoveryApplySignature) {
-      const applyFinality = await waitForFinality(rpc, escrow.recoveryApplySignature as Signature);
+      const applyFinality = await waitForFinality(
+        rpc, escrow.recoveryApplySignature as Signature, recordedAtOf(context.escrow, escrow.recoveryApplySignature)
+      );
       if (applyFinality === "pending") {
         return { status: "pending", signature: escrow.recoveryApplySignature, phase: "reserve_balance_apply" };
       }
