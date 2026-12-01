@@ -54,6 +54,8 @@ const h = vi.hoisted(() => ({
   signatureSteps: {} as Record<string, string>,
   pendingSignatures: new Set<string>(),
   pendingSteps: new Set<string>(),
+  /** Signatures the cluster has no record of at all (never landed, or dropped). */
+  unseenSignatures: new Set<string>(),
   contextAccounts: new Set<string>(),
   zeroContexts: false,
   closingContext: "",
@@ -122,6 +124,17 @@ function claimAccountData(): string {
   return Buffer.from(data).toString("base64");
 }
 function stepFor(signature: string): string { return h.signatureSteps[signature] ?? "other"; }
+/**
+ * Simulates a network that does not finalize `step`: once that step's transaction has been
+ * sent, the clock is already past any finality deadline. The clock follows what has been sent,
+ * not how many times it is read, so these tests do not depend on how many clock reads the code
+ * under test makes.
+ */
+function stallFinalityOf(step: string) {
+  return vi.spyOn(Date, "now").mockImplementation(() =>
+    Object.values(h.signatureSteps).includes(step) ? 121_000 : 0
+  );
+}
 function finalizedTransaction(signature: string) {
   const step = stepFor(signature);
   let instructions: Array<Record<string, unknown>>;
@@ -187,7 +200,12 @@ function finalizedTransaction(signature: string) {
     meta: { err: failed ? { InstructionError: [0, "Custom"] } : null },
     transaction: {
       signatures: [signature],
-      message: { accountKeys: [h.reserveAuthority], instructions }
+      // The Reserve authority signs: signers are the first numRequiredSignatures keys.
+      message: {
+        header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 0 },
+        accountKeys: [h.reserveAuthority],
+        instructions
+      }
     }
   };
 }
@@ -273,6 +291,7 @@ function resetHarness(): void {
     signatureSteps: {},
     pendingSignatures: new Set<string>(),
     pendingSteps: new Set<string>(),
+    unseenSignatures: new Set<string>(),
     contextAccounts: new Set<string>(),
     zeroContexts: false,
     closingContext: "",
@@ -325,7 +344,7 @@ vi.mock("@solana/kit", () => ({
     getBalance: () => ({ send: async () => ({ value: 1_000_000_000n }) }),
     getSignatureStatuses: (signatures: string[]) => ({
       send: async () => ({
-        value: signatures.map((signature) => ({
+        value: signatures.map((signature) => h.unseenSignatures.has(String(signature)) ? null : ({
           confirmationStatus: h.pendingSignatures.has(String(signature)) ||
             h.pendingSteps.has(stepFor(String(signature))) ? "confirmed" : "finalized",
           err: h.failStep === stepFor(String(signature)) ? { InstructionError: [0, "Custom"] } : null
@@ -1015,10 +1034,7 @@ describe("settleContributorPayrollAllocation integration", () => {
 
     it("releases the settlement lock once a pending funding is verified on a later check", async () => {
       h.pendingSteps.add("escrow_funding");
-      let clock = 0;
-      const clockSpy = vi.spyOn(Date, "now").mockImplementation(() =>
-        h.currentStep === "escrow_funding" && h.sendCount > 0 ? (clock++ === 0 ? 0 : 121_000) : 0
-      );
+      const clockSpy = stallFinalityOf("escrow_funding");
       const first = await fundUnclaimedPayrollClaimEscrow({} as any, fundInput);
       clockSpy.mockRestore();
       expect(first.status).toBe("pending");
@@ -1080,10 +1096,7 @@ describe("settleContributorPayrollAllocation integration", () => {
 
     it("verifies a sent funding even though the reserve no longer holds the full amount", async () => {
       h.pendingSteps.add("escrow_funding");
-      let clock = 0;
-      const clockSpy = vi.spyOn(Date, "now").mockImplementation(() =>
-        h.currentStep === "escrow_funding" && h.sendCount > 0 ? (clock++ === 0 ? 0 : 121_000) : 0
-      );
+      const clockSpy = stallFinalityOf("escrow_funding");
       await fundUnclaimedPayrollClaimEscrow({} as any, fundInput);
       clockSpy.mockRestore();
       h.pendingSteps.delete("escrow_funding");
@@ -1095,6 +1108,88 @@ describe("settleContributorPayrollAllocation integration", () => {
       const result = await fundUnclaimedPayrollClaimEscrow({} as any, fundInput);
       expect(result.status).toBe("funded");
       expect(h.executionOrder).not.toContain("deposit");
+    });
+
+    describe("a funding signature the network never saw", () => {
+      /** The first request sent the funding transfer and the network never confirmed it. */
+      async function leaveFundingUnseen() {
+        h.pendingSteps.add("escrow_funding");
+        const clockSpy = stallFinalityOf("escrow_funding");
+        const first = await fundUnclaimedPayrollClaimEscrow({} as any, fundInput);
+        clockSpy.mockRestore();
+        expect(first.status).toBe("pending");
+        const signature = Object.keys(h.signatureSteps).find((key) => h.signatureSteps[key] === "escrow_funding") ?? "";
+        expect(signature).not.toBe("");
+        h.pendingSteps.delete("escrow_funding");
+        h.unseenSignatures.add(signature);
+        h.executionOrder.length = 0;
+        return signature;
+      }
+
+      it("rolls the funding back once the signature is old enough to be dropped and nothing moved", async () => {
+        const signature = await leaveFundingUnseen();
+        h.escrowUpdatedAt = staleAt();
+        const result = await fundUnclaimedPayrollClaimEscrow({} as any, fundInput);
+        expect(result).toMatchObject({ status: "retry_ready", signature });
+        expect(h.escrowStatus).toBe("ready");
+        expect(h.allocation.status).toBe("unclaimed");
+        expect(h.releaseCalls).toBeGreaterThanOrEqual(1);
+        expect(h.executionOrder).not.toContain("escrow_funding");
+      });
+
+      it("keeps waiting while the unseen signature is still young", async () => {
+        const signature = await leaveFundingUnseen();
+        h.escrowUpdatedAt = new Date();
+        const result = await fundUnclaimedPayrollClaimEscrow({} as any, fundInput);
+        expect(result).toMatchObject({ status: "pending", signature });
+        expect(h.escrowStatus).toBe("funding");
+        expect(h.allocation.status).toBe("settlement_pending");
+        expect(h.releaseCalls).toBe(0);
+      });
+
+      it("never rolls back when the balances show the transfer did land", async () => {
+        const signature = await leaveFundingUnseen();
+        h.reserveAvailable -= 1_250_000n;
+        h.escrowPending += 1_250_000n;
+        h.escrowFunded = true;
+        h.escrowUpdatedAt = staleAt();
+        const result = await fundUnclaimedPayrollClaimEscrow({} as any, fundInput);
+        expect(result).toMatchObject({ status: "pending", signature });
+        expect(h.escrowStatus).toBe("funding");
+        expect(h.releaseCalls).toBe(0);
+      });
+    });
+
+    describe("a recorded setup signature the network never saw", () => {
+      const setupSignature = "unseen-proof-setup-signature";
+      /** A funding attempt recorded its snapshot and a setup signature, then its request ended. */
+      function recordFundingAttempt(recordedAt: Date) {
+        h.allocation.status = "settlement_pending";
+        h.allocation.settlementContextSignatures = [setupSignature];
+        h.allocation.updatedAt = recordedAt;
+        h.escrowStatus = "funding";
+        h.escrowUpdatedAt = recordedAt;
+        h.fundingSourceAvailableBefore = h.reserveAvailable.toString();
+        h.fundingDestinationAvailableBefore = h.escrowAvailable.toString();
+        h.unseenSignatures.add(setupSignature);
+      }
+
+      it("rolls the attempt back once the setup signature is old enough to be dropped", async () => {
+        recordFundingAttempt(staleAt());
+        const result = await fundUnclaimedPayrollClaimEscrow({} as any, fundInput);
+        expect(result.status).toBe("retry_ready");
+        expect(h.escrowStatus).toBe("ready");
+        expect(h.allocation.status).toBe("unclaimed");
+        expect(h.executionOrder).not.toContain("escrow_funding");
+      });
+
+      it("keeps waiting on a young unseen setup signature", async () => {
+        recordFundingAttempt(new Date());
+        const result = await fundUnclaimedPayrollClaimEscrow({} as any, fundInput);
+        expect(result).toMatchObject({ status: "pending", signature: setupSignature });
+        expect(h.escrowStatus).toBe("funding");
+        expect(h.releaseCalls).toBe(0);
+      });
     });
 
     it("never touches a lock held by a contributor claim", async () => {
@@ -1150,15 +1245,83 @@ describe("settleContributorPayrollAllocation integration", () => {
 
   it("reports pending when a submitted payout has not reached finality", async () => {
     h.pendingSteps.add("transfer");
-    let pendingClockCalls = 0;
-    vi.spyOn(Date, "now").mockImplementation(() =>
-      h.currentStep === "transfer" && h.sendCount > 0
-        ? (pendingClockCalls++ === 0 ? 0 : 121_000) : 0
-    );
+    stallFinalityOf("transfer");
     const result = await settleContributorPayrollAllocation({} as any, input);
     expect(result).toMatchObject({ status: "pending", signature: payoutSignature() });
     expect(h.ledgerCalls).toBe(0);
     expect(h.attachCalls).toBe(1);
+  });
+
+  describe("a payout signature the network never saw", () => {
+    const longAgo = () => new Date(Date.now() - 10 * 60 * 1000);
+    /** The first request sent the payout and the network never confirmed it. */
+    async function leavePayoutUnseen() {
+      h.pendingSteps.add("transfer");
+      const clockSpy = stallFinalityOf("transfer");
+      const first = await settleContributorPayrollAllocation({} as any, input);
+      clockSpy.mockRestore();
+      expect(first).toMatchObject({ status: "pending", signature: payoutSignature() });
+      h.pendingSteps.delete("transfer");
+      h.unseenSignatures.add(payoutSignature());
+    }
+
+    it("releases the claim for a retry once the signature is old enough to be dropped and nothing moved", async () => {
+      await leavePayoutUnseen();
+      h.allocation.updatedAt = longAgo();
+      const result = await settleContributorPayrollAllocation({} as any, input);
+      expect(result).toMatchObject({ status: "retry_ready", signature: payoutSignature() });
+      expect(h.releasedFailedCalls).toBe(1);
+      expect(h.ledgerCalls).toBe(0);
+    });
+
+    it("keeps waiting while the unseen signature is still young", async () => {
+      await leavePayoutUnseen();
+      h.allocation.updatedAt = new Date();
+      const result = await settleContributorPayrollAllocation({} as any, input);
+      expect(result).toMatchObject({ status: "pending", signature: payoutSignature() });
+      expect(h.releasedFailedCalls).toBe(0);
+    });
+
+    it("never releases it when the private escrow debit is visible", async () => {
+      await leavePayoutUnseen();
+      h.allocation.updatedAt = longAgo();
+      h.escrowAvailable -= 1_250_000n;
+      const result = await settleContributorPayrollAllocation({} as any, input);
+      expect(result).toMatchObject({ status: "pending", signature: payoutSignature() });
+      expect(h.releasedFailedCalls).toBe(0);
+      expect(h.ledgerCalls).toBe(0);
+    });
+  });
+
+  describe("a recorded proof setup signature the network never saw", () => {
+    const setupSignature = "unseen-payout-setup-signature";
+    function recordPayoutAttempt(recordedAt: Date) {
+      h.escrowStatus = "funded";
+      h.escrowFunded = true;
+      h.escrowAvailable = 1_250_000n;
+      h.allocation.status = "settlement_pending";
+      h.allocation.settlementSignature = null;
+      h.allocation.settlementSourceAvailableBefore = "1250000";
+      h.allocation.settlementContextSignatures = [setupSignature];
+      h.allocation.updatedAt = recordedAt;
+      h.unseenSignatures.add(setupSignature);
+    }
+
+    it("releases the attempt and cashes out once the signature is old enough to be dropped", async () => {
+      recordPayoutAttempt(new Date(Date.now() - 10 * 60 * 1000));
+      const result = await settleContributorPayrollAllocation({} as any, input);
+      expect(result.status).toBe("claimed");
+      expect(h.releaseCalls).toBeGreaterThanOrEqual(1);
+      expect(h.ledgerCalls).toBe(1);
+    });
+
+    it("keeps waiting on a young unseen setup signature", async () => {
+      recordPayoutAttempt(new Date());
+      const result = await settleContributorPayrollAllocation({} as any, input);
+      expect(result).toMatchObject({ status: "pending", signature: setupSignature });
+      expect(h.releaseCalls).toBe(0);
+      expect(h.ledgerCalls).toBe(0);
+    });
   });
 
   it("reconciles a prior pending signature without re-submitting a transfer", async () => {
@@ -1197,11 +1360,7 @@ describe("settleContributorPayrollAllocation integration", () => {
     async (mode) => {
       if (mode === "pending") {
         h.pendingSteps.add("finalize_claimed");
-        let pendingClockCalls = 0;
-        vi.spyOn(Date, "now").mockImplementation(() =>
-          h.currentStep === "finalize_claimed" && h.sendCount > 0
-            ? (pendingClockCalls++ === 0 ? 0 : 121_000) : 0
-        );
+        stallFinalityOf("finalize_claimed");
       } else {
         h.failStep = "finalize_claimed";
       }

@@ -39,8 +39,8 @@ import { logServerFailure, logServerRejection } from "../server-error-log";
 import { verifyPayrollClaimTransaction } from "./payroll-program-verification";
 import { PayrollClaimVerificationError } from "./payroll-claim-verification-error";
 import {
-  bindSettlementPendingStateToConfidentialTransfer, classifyTransactionFinality,
-  getProofContextAddresses, isOrphanedAttempt, matchesConfiguredReserveState,
+  bindSettlementPendingStateToConfidentialTransfer, classifyPersistedSignature, classifyTransactionFinality,
+  getProofContextAddresses, isOrphanedAttempt, latestRecordedAt, matchesConfiguredReserveState,
   matchesExactConfidentialDebit
 } from "./payroll-confidential-settlement-policy";
 import { closeProofContexts, proofContextsReady } from "./proof-context-accounts";
@@ -54,11 +54,13 @@ import {
   createConfidentialSequenceProgress
 } from "../../components/workspace/confidential-operation-sequence";
 import { configuredRpcEndpoint } from "./rpc-configured";
+import { remainingFinalityMs, withRequestFinalityBudget } from "./request-finality-budget";
 
-// Synchronous Netlify functions stop at 60 seconds. Waiting longer would let
-// the platform cut the response off; a slower finality is returned as the
-// existing resumable "pending" state and continued from its persisted signature.
-const FINALITY_TIMEOUT_MS = 40_000;
+// Synchronous Netlify functions stop at 60 seconds. Every finality wait in a
+// request draws on one shared budget (see request-finality-budget.ts), so a
+// slower finality is returned as the existing resumable "pending" state and
+// continued from its persisted signature instead of the platform cutting the
+// response off.
 const INSTRUCTIONS_SYSVAR = address("Sysvar1nstructions1111111111111111111111111");
 const SYSTEM_PROGRAM = address("11111111111111111111111111111111");
 const encoder = new TextEncoder();
@@ -185,7 +187,7 @@ async function executePlan(
   // Steps run in plan order (create a proof account, then verify into it) and the
   // whole plan is settled to finality before this returns; see the runner.
   return executeTransactionPlanSequentially({
-    rpc, plan: planned, timeoutMs: FINALITY_TIMEOUT_MS, onSubmitted: submitted,
+    rpc, plan: planned, timeoutMs: remainingFinalityMs(), onSubmitted: submitted,
     prepare: async (message) => {
       const signed = await partiallySignTransactionMessageWithSigners(
         addSignersToTransactionMessage([feePayer, ...additionalSigners], message)
@@ -260,13 +262,18 @@ async function ensureReserveProgramConfigured(input: {
 }
 export async function proofSetupFinality(
   rpc: ReturnType<typeof createSolanaRpc>,
-  signatures: string[]
+  signatures: string[],
+  /** When the signatures were last written, so a dropped one can be told from a slow one. */
+  recordedAt?: Date | null
 ): Promise<Finality> {
   if (signatures.length === 0) return "pending";
   try {
     for (const value of signatures) {
       const status = (await rpc.getSignatureStatuses([value as Signature], { searchTransactionHistory: true }).send()).value[0];
-      const finality = classifyTransactionFinality(status);
+      // A setup transaction the cluster never saw, long after its blockhash expired, can
+      // never land: it is a failed setup, not one that is still pending.
+      const persisted = classifyPersistedSignature(status, recordedAt);
+      const finality: Finality = persisted === "dropped" ? "failed" : persisted;
       if (finality !== "finalized") return finality;
     }
     return "finalized";
@@ -698,6 +705,8 @@ async function fundPayrollClaimEscrow(
     reserveToken: string; escrowTokenAccount: string; mint: string; amountBaseUnits: string;
     allocationCommitment: string; amountCommitment: string;
     proofContexts: string[]; contextSignatures: string[];
+    /** When the allocation last recorded a signature; the signatures are never newer than this. */
+    contextRecordedAt?: Date | null;
   }
 ): Promise<{
   status: "funded" | "pending" | "retry_ready"; signature?: string;
@@ -772,10 +781,15 @@ async function fundPayrollClaimEscrow(
     const beforeSource = escrow.fundingSourceAvailableBefore;
     const beforeDestination = escrow.fundingDestinationAvailableBefore;
     if (beforeSource === null || beforeDestination === null) return { status: "pending" as const, signature };
-    const finality = classifyTransactionFinality(
-      (await rpc.getSignatureStatuses([signature as Signature], { searchTransactionHistory: true }).send()).value[0]
+    // A signature the cluster never saw, long after its blockhash expired, was
+    // dropped and can never land. It follows the failed path, which only rolls
+    // back when the chain state proves nothing moved.
+    const persisted = classifyPersistedSignature(
+      (await rpc.getSignatureStatuses([signature as Signature], { searchTransactionHistory: true }).send()).value[0],
+      escrow.updatedAt
     );
-    if (finality === "pending") return { status: "pending" as const, signature };
+    if (persisted === "pending") return { status: "pending" as const, signature };
+    const finality: Finality = persisted === "dropped" ? "failed" : persisted;
     const balances = await readBalances();
     const sourceAfter = balances.source.confidential.availableBalance.toString();
     const destinationAfterAvailable = balances.destination.confidential.availableBalance.toString();
@@ -872,11 +886,16 @@ async function fundPayrollClaimEscrow(
     if (escrow.fundingSignature) return reconcileFundingSignature(escrow.fundingSignature);
     // A persisted signature can outlive a failed database write in the submission callback.
     // Search all retained attempt signatures before deciding whether a new transfer is safe.
+    const contextRecordedAt = latestRecordedAt(input.contextRecordedAt, escrow.updatedAt);
     for (const signature of input.contextSignatures) {
-      const status = classifyTransactionFinality(
-        (await rpc.getSignatureStatuses([signature as Signature], { searchTransactionHistory: true }).send()).value[0]
+      const status = classifyPersistedSignature(
+        (await rpc.getSignatureStatuses([signature as Signature], { searchTransactionHistory: true }).send()).value[0],
+        contextRecordedAt
       );
       if (status === "pending") return { status: "pending", signature };
+      // A transaction the cluster never saw, long after its blockhash expired, never landed, so
+      // there is nothing of it to read; the balance and claim checks below decide what is next.
+      if (status === "dropped") continue;
       const tx = await rpc.getTransaction(signature as Signature, {
         encoding: "json", commitment: "finalized", maxSupportedTransactionVersion: 0
       }).send();
@@ -910,7 +929,7 @@ async function fundPayrollClaimEscrow(
       return { status: "pending", stage: "balances_unverified" };
     }
     const finality = input.contextSignatures.length
-      ? await proofSetupFinality(rpc, input.contextSignatures) : "finalized";
+      ? await proofSetupFinality(rpc, input.contextSignatures, contextRecordedAt) : "finalized";
     if (finality === "pending") return { status: "pending", stage: "proof_setup_unconfirmed" };
     return rollbackUnsubmittedFunding();
   }
@@ -1100,7 +1119,14 @@ async function verifyAllocationClaimCreation(
   }
 }
 
-export async function fundUnclaimedPayrollClaimEscrow(
+export function fundUnclaimedPayrollClaimEscrow(
+  db: Database,
+  input: { workspaceId: string; runId: string; allocationId: string }
+): Promise<PayrollClaimEscrowFundingResult> {
+  return withRequestFinalityBudget(() => fundUnclaimedPayrollClaimEscrowWithinBudget(db, input));
+}
+
+async function fundUnclaimedPayrollClaimEscrowWithinBudget(
   db: Database,
   input: { workspaceId: string; runId: string; allocationId: string }
 ): Promise<PayrollClaimEscrowFundingResult> {
@@ -1332,7 +1358,8 @@ export async function fundUnclaimedPayrollClaimEscrow(
           allocationCommitment: evidence.allocationCommitment,
           amountCommitment,
           proofContexts: allocation.settlementProofContextAddresses ?? [],
-          contextSignatures: allocation.settlementContextSignatures ?? []
+          contextSignatures: allocation.settlementContextSignatures ?? [],
+          contextRecordedAt: allocation.updatedAt
         });
         // Funding holds the settlement lock for its whole attempt, whether this
         // request took it or an earlier one did (a re-check). Once the funding is
@@ -1438,6 +1465,8 @@ async function reconcileSettlement(
     authority: string; commitment: string; amountCommitment: string; escrowTokenAccount: string;
     workspace: string; reserveState: string; reserveToken: string; destination: string;
     sourceBefore: string; proofContexts: string[]; proofDurationMs?: number;
+    /** When the settlement signature was recorded, so a dropped one can be told from a slow one. */
+    recordedAt?: Date | null;
   }
 ): Promise<PayrollSettlementResult> {
   const [statusResult, balances] = await Promise.all([
@@ -1446,10 +1475,13 @@ async function reconcileSettlement(
   ]);
   const status = statusResult.value[0];
   const sourceAfter = balances.confidential.availableBalance.toString();
-  const finality = classifyTransactionFinality(status);
-  if (finality === "pending") {
+  // A dropped signature follows the failed path, which only rolls back when the
+  // chain state proves nothing moved.
+  const persisted = classifyPersistedSignature(status, input.recordedAt);
+  if (persisted === "pending") {
     return { status: "pending", signature: input.settlementSignature, proofDurationMs: input.proofDurationMs };
   }
+  const finality: Finality = persisted === "dropped" ? "failed" : persisted;
   if (finality === "failed") {
     if (sourceAfter !== input.sourceBefore || balances.confidential.pendingBalance !== 0n) {
       return { status: "pending", signature: input.settlementSignature, proofDurationMs: input.proofDurationMs };
@@ -1555,13 +1587,22 @@ async function reconcileSettlement(
 }
 
 
+type ContributorSettlementInput = {
+  workspaceId: string; runId: string; allocationId: string; contributorId: string;
+  contributorAddress: string; contributorUserId: string;
+};
+
 /** Settles a single committed allocation only after the finalized escrow transfer and Claim PDA agree. */
-export async function settleContributorPayrollAllocation(
+export function settleContributorPayrollAllocation(
   db: Database,
-  input: {
-    workspaceId: string; runId: string; allocationId: string; contributorId: string;
-    contributorAddress: string; contributorUserId: string;
-  }
+  input: ContributorSettlementInput
+): Promise<PayrollSettlementResult> {
+  return withRequestFinalityBudget(() => settleContributorPayrollAllocationWithinBudget(db, input));
+}
+
+async function settleContributorPayrollAllocationWithinBudget(
+  db: Database,
+  input: ContributorSettlementInput
 ): Promise<PayrollSettlementResult> {
   const payroll = await getWorkspacePayrollRun(db, input.workspaceId, input.runId);
   const allocation = payroll?.allocations.find((row) => row.id === input.allocationId);
@@ -1668,7 +1709,8 @@ export async function settleContributorPayrollAllocation(
           commitment: evidence.allocationCommitment, amountCommitment,
           escrowTokenAccount, workspace, reserveState, reserveToken, destination,
           sourceBefore: allocation.settlementSourceAvailableBefore ?? "0",
-          proofContexts: allocation.settlementProofContextAddresses ?? []
+          proofContexts: allocation.settlementProofContextAddresses ?? [],
+          recordedAt: allocation.updatedAt
         });
       }
 
@@ -1680,10 +1722,14 @@ export async function settleContributorPayrollAllocation(
         const contexts = allocation.settlementProofContextAddresses ?? [];
         const signatures = allocation.settlementContextSignatures ?? [];
         for (const signature of signatures) {
-          const finality = classifyTransactionFinality(
-            (await rpc.getSignatureStatuses([signature as Signature], { searchTransactionHistory: true }).send()).value[0]
+          const persisted = classifyPersistedSignature(
+            (await rpc.getSignatureStatuses([signature as Signature], { searchTransactionHistory: true }).send()).value[0],
+            allocation.updatedAt
           );
-          if (finality === "pending") return { status: "pending", signature };
+          if (persisted === "pending") return { status: "pending", signature };
+          // A setup transaction the cluster never saw, long after its blockhash expired, never
+          // landed, so there is nothing of it to read; the claim state below decides what is next.
+          if (persisted === "dropped") continue;
           const tx = await rpc.getTransaction(signature as Signature, {
             encoding: "json", commitment: "finalized", maxSupportedTransactionVersion: 0
           }).send();
@@ -1856,7 +1902,8 @@ export async function settleContributorPayrollAllocation(
           escrowTokenAccount, mint, amountBaseUnits: allocation.amountBaseUnits,
           allocationCommitment: evidence.allocationCommitment, amountCommitment,
           proofContexts,
-          contextSignatures: allocation.settlementContextSignatures ?? []
+          contextSignatures: allocation.settlementContextSignatures ?? [],
+          contextRecordedAt: allocation.updatedAt
         });
         // A funded escrow whose proof cleanup is unfinished still tracks those
         // contexts; the claim waits so that tracking is not dropped below.

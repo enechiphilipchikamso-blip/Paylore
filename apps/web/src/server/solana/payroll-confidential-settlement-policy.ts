@@ -63,6 +63,47 @@ export function classifyTransactionFinality(
   return status.err === null || status.err === undefined ? "finalized" : "failed";
 }
 
+/**
+ * A transaction whose blockhash has expired can never land, and a blockhash
+ * expires within about two minutes. A persisted signature the cluster still has
+ * no record of this long after it was written was dropped, not slow.
+ */
+export const DROPPED_SIGNATURE_AFTER_MS = 3 * 60 * 1000;
+
+export type PersistedSignatureState = TransactionFinality | "dropped";
+
+/**
+ * Classifies a signature recorded before it was confirmed. `recordedAt` is when
+ * it was written; without it (or while the cluster has any record of the
+ * signature, even an unfinalized one) the answer stays "pending" so a slow
+ * transaction is never rolled back as dropped. A failed status lookup must be
+ * reported by the caller as pending, never passed here as "no record".
+ */
+export function classifyPersistedSignature(
+  status: { err?: unknown; confirmationStatus?: string | null } | null | undefined,
+  recordedAt: Date | null | undefined,
+  now: number = Date.now()
+): PersistedSignatureState {
+  if (status) return classifyTransactionFinality(status);
+  return recordedAt instanceof Date && now - recordedAt.getTime() > DROPPED_SIGNATURE_AFTER_MS
+    ? "dropped"
+    : "pending";
+}
+
+/**
+ * The latest of several "last written" times. A signature is recorded on one row
+ * while the attempt that owns it may also have touched another, and the latest
+ * write is the one that can never be older than the signature, so it is the
+ * safe time to measure a dropped signature from.
+ */
+export function latestRecordedAt(...times: readonly (Date | null | undefined)[]): Date | null {
+  let latest: Date | null = null;
+  for (const time of times) {
+    if (time instanceof Date && !Number.isNaN(time.getTime()) && (latest === null || time > latest)) latest = time;
+  }
+  return latest;
+}
+
 /** Confirms the decrypted reserve debit equals the server-approved integer USDC amount. */
 export function matchesExactConfidentialDebit(input: {
   amountBaseUnits: string;

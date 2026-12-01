@@ -3,8 +3,9 @@ import { address, getAddressEncoder, singleInstructionPlan, type Instruction } f
 import { TOKEN_2022_PROGRAM_ADDRESS } from "@solana-program/token-2022";
 import { ZK_ELGAMAL_PROOF_PROGRAM_ADDRESS } from "@solana-program/zk-elgamal-proof";
 import {
-  bindSettlementPendingStateToConfidentialTransfer, classifyProofContextAccount, getProofContextAddresses, isExpectedConfidentialTransfer,
-  isOrphanedAttempt, matchesConfiguredReserveState, matchesExactConfidentialDebit, ORPHANED_ATTEMPT_AFTER_MS,
+  bindSettlementPendingStateToConfidentialTransfer, classifyPersistedSignature, classifyProofContextAccount, DROPPED_SIGNATURE_AFTER_MS,
+  getProofContextAddresses, isExpectedConfidentialTransfer,
+  isOrphanedAttempt, latestRecordedAt, matchesConfiguredReserveState, matchesExactConfidentialDebit, ORPHANED_ATTEMPT_AFTER_MS,
   pickContextStateAuthority, proofContextsReadyForTransfer, readContextStateAuthority
 } from "./payroll-confidential-settlement-policy";
 
@@ -263,5 +264,53 @@ describe("proof context account classification", () => {
       expect(proofContextsReadyForTransfer([closable, closable], gasTank.address, 3)).toBe(false);
       expect(proofContextsReadyForTransfer([], gasTank.address, 0)).toBe(true);
     });
+  });
+});
+
+describe("classifyPersistedSignature", () => {
+  const now = 10_000_000;
+  const recentlyRecorded = new Date(now - 30_000);
+  const longAgo = new Date(now - DROPPED_SIGNATURE_AFTER_MS - 1);
+
+  it("keeps a signature the cluster has never seen pending while it is young", () => {
+    expect(classifyPersistedSignature(null, recentlyRecorded, now)).toBe("pending");
+    expect(classifyPersistedSignature(undefined, new Date(now - DROPPED_SIGNATURE_AFTER_MS), now)).toBe("pending");
+  });
+
+  it("calls a signature dropped only when it is unknown to the cluster and old", () => {
+    expect(classifyPersistedSignature(null, longAgo, now)).toBe("dropped");
+    expect(classifyPersistedSignature(undefined, longAgo, now)).toBe("dropped");
+  });
+
+  it("never calls a signature dropped without a recorded time", () => {
+    expect(classifyPersistedSignature(null, null, now)).toBe("pending");
+    expect(classifyPersistedSignature(null, undefined, now)).toBe("pending");
+  });
+
+  it("never calls a signature the cluster knows about dropped, however old", () => {
+    expect(classifyPersistedSignature({ err: null, confirmationStatus: "processed" }, longAgo, now)).toBe("pending");
+    expect(classifyPersistedSignature({ err: null, confirmationStatus: "confirmed" }, longAgo, now)).toBe("pending");
+    expect(classifyPersistedSignature({ err: null, confirmationStatus: "finalized" }, longAgo, now)).toBe("finalized");
+    expect(classifyPersistedSignature({ err: { InstructionError: [0, "Custom"] }, confirmationStatus: "finalized" }, longAgo, now)).toBe("failed");
+  });
+});
+
+describe("latestRecordedAt", () => {
+  it("returns the latest of the times it is given", () => {
+    const early = new Date(1_000);
+    const late = new Date(9_000);
+    expect(latestRecordedAt(early, late)?.getTime()).toBe(9_000);
+    expect(latestRecordedAt(late, early)?.getTime()).toBe(9_000);
+  });
+
+  it("ignores missing and invalid times", () => {
+    const only = new Date(5_000);
+    expect(latestRecordedAt(null, undefined, new Date(Number.NaN), only)?.getTime()).toBe(5_000);
+  });
+
+  it("returns null when there is no usable time, so nothing is ever called dropped", () => {
+    expect(latestRecordedAt()).toBeNull();
+    expect(latestRecordedAt(null, undefined)).toBeNull();
+    expect(classifyPersistedSignature(null, latestRecordedAt(null, undefined), 10_000_000)).toBe("pending");
   });
 });
