@@ -29,6 +29,12 @@ describe("workspace navigation policy", () => {
     expect(items).not.toContain("/workspace/workspace-a/settings/deletion");
   });
 
+  it("offers the Gas Tank to Organization Administrators only", () => {
+    expect(hrefs("organization_admin")).toContain("/workspace/workspace-a/gas-tank");
+    expect(hrefs("finance_auditor")).not.toContain("/workspace/workspace-a/gas-tank");
+    expect(hrefs("contributor")).not.toContain("/workspace/workspace-a/gas-tank");
+  });
+
   it("limits contributor navigation to home, compensation and personal notifications", () => {
     expect(hrefs("contributor")).toEqual([
       "/workspace/workspace-a",

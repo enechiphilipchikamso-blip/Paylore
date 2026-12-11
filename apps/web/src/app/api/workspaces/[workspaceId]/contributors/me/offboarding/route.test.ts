@@ -5,7 +5,7 @@ const mocks = vi.hoisted(() => ({
   getSessionState: vi.fn(), getWorkspaceForUser: vi.fn(), findWorkspaceContributorByWallet: vi.fn(),
   getContributorConfidentialAccount: vi.fn(), getCompletedContributorOffboardingByWallet: vi.fn(),
   hasOpenContributorPayrollAllocations: vi.fn(), completeContributorOffboarding: vi.fn(),
-  verifyConfidentialAccountClose: vi.fn(), loadPayloreConfig: vi.fn()
+  verifyConfidentialAccountClose: vi.fn(), loadPayloreConfig: vi.fn(), getWorkspaceGasTank: vi.fn()
 }));
 vi.mock("@paylore/database", () => ({
   completeContributorOffboarding: mocks.completeContributorOffboarding,
@@ -13,6 +13,7 @@ vi.mock("@paylore/database", () => ({
   findWorkspaceContributorByWallet: mocks.findWorkspaceContributorByWallet,
   getContributorConfidentialAccount: mocks.getContributorConfidentialAccount,
   getWorkspaceForUser: mocks.getWorkspaceForUser,
+  getWorkspaceGasTank: mocks.getWorkspaceGasTank,
   hasOpenContributorPayrollAllocations: mocks.hasOpenContributorPayrollAllocations
 }));
 vi.mock("../../../../../../../server/db", () => ({ getDatabase: mocks.getDatabase }));
@@ -29,6 +30,7 @@ vi.mock("../../../../../../../server/solana/confidential-account-verification", 
   },
   verifyConfidentialAccountClose: mocks.verifyConfidentialAccountClose
 }));
+import { ConfidentialAccountVerificationError } from "../../../../../../../server/solana/confidential-account-verification";
 import { POST } from "./route";
 const context = { params: Promise.resolve({ workspaceId: "workspace-a" }) };
 const closeSignature = "5".repeat(88);
@@ -55,6 +57,7 @@ describe("contributor self-offboarding route", () => {
     mocks.completeContributorOffboarding.mockResolvedValue("completed");
     mocks.verifyConfidentialAccountClose.mockResolvedValue("token-account-a");
     mocks.loadPayloreConfig.mockReturnValue({ PAYLORE_WRAPPED_USDC_MINT: "wrapped-mint" });
+    mocks.getWorkspaceGasTank.mockResolvedValue({ address: "gas-tank", balanceLamports: "1" });
   });
 
   it("preflights obligations before an on-chain close can occur", async () => {
@@ -151,8 +154,39 @@ describe("contributor self-offboarding route", () => {
       status: "left_workspace", replayed: false, manualAccountClose: true
     });
     expect(mocks.verifyConfidentialAccountClose).toHaveBeenCalledWith({
-      signature: closeSignature, walletAddress: "contributor-wallet", mintAddress: "wrapped-mint"
+      signature: closeSignature, walletAddress: "contributor-wallet", mintAddress: "wrapped-mint",
+      // CloseAccount is Gas-Tank-only, so the finalized close must have been paid by this Gas Tank.
+      requiredFeePayerAddress: "gas-tank"
     });
+  });
+
+  it("does not accept a close the contributor paid for with their own wallet", async () => {
+    mocks.getContributorConfidentialAccount.mockResolvedValue({
+      status: "ready", ownerWalletAddress: "contributor-wallet", tokenAccountAddress: "token-account-a"
+    });
+    mocks.verifyConfidentialAccountClose.mockRejectedValue(
+      new ConfidentialAccountVerificationError("confidential_account_close_not_sponsored")
+    );
+    const response = await POST(request({
+      acknowledgement: "Acknowledge & Leave Workspace", closeTransactionSignature: closeSignature
+    }), context);
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual({ error: "confidential_account_close_not_sponsored" });
+    expect(mocks.completeContributorOffboarding).not.toHaveBeenCalled();
+  });
+
+  it("does not accept any close when the workspace has no Gas Tank to have paid for it", async () => {
+    mocks.getContributorConfidentialAccount.mockResolvedValue({
+      status: "ready", ownerWalletAddress: "contributor-wallet", tokenAccountAddress: "token-account-a"
+    });
+    mocks.getWorkspaceGasTank.mockResolvedValue(null);
+    const response = await POST(request({
+      acknowledgement: "Acknowledge & Leave Workspace", closeTransactionSignature: closeSignature
+    }), context);
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual({ error: "confidential_account_close_not_sponsored" });
+    expect(mocks.verifyConfidentialAccountClose).not.toHaveBeenCalled();
+    expect(mocks.completeContributorOffboarding).not.toHaveBeenCalled();
   });
 
   it("leaves without closing an account that has not been configured", async () => {

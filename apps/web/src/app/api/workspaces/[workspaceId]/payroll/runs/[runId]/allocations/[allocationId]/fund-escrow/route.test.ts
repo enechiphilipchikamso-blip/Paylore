@@ -6,7 +6,8 @@ const mocks = vi.hoisted(() => ({
   clearSessionCookie: vi.fn(),
   getDatabase: vi.fn(),
   assertSameOrigin: vi.fn(),
-  fundUnclaimedPayrollClaimEscrow: vi.fn()
+  fundUnclaimedPayrollClaimEscrow: vi.fn(),
+  denyPaidOnlyOperation: vi.fn()
 }));
 
 vi.mock("@paylore/database", () => ({
@@ -22,6 +23,16 @@ vi.mock("../../../../../../../../../../server/db", () => ({
 vi.mock("../../../../../../../../../../server/security", () => ({
   assertSameOrigin: mocks.assertSameOrigin,
   RequestSecurityError: class RequestSecurityError extends Error {}
+}));
+vi.mock("../../../../../../../../../../server/workspace-entitlement", () => ({
+  denyPaidOnlyOperation: mocks.denyPaidOnlyOperation
+}));
+vi.mock("../../../../../../../../../../server/archive-sponsor-budget", () => ({
+  ArchiveSponsorBudgetError: class ArchiveSponsorBudgetError extends Error {
+    constructor(readonly code: string) {
+      super(code);
+    }
+  }
 }));
 vi.mock("../../../../../../../../../../server/solana/payroll-confidential-settlement", () => ({
   fundUnclaimedPayrollClaimEscrow: mocks.fundUnclaimedPayrollClaimEscrow,
@@ -52,6 +63,7 @@ beforeEach(() => {
     status: "funded",
     signature: "funding-signature"
   });
+  mocks.denyPaidOnlyOperation.mockResolvedValue(null);
 });
 
 describe("payroll claim escrow funding route", () => {
@@ -116,6 +128,27 @@ describe("payroll claim escrow funding route", () => {
     warn.mockRestore();
   });
 
+  it("asks the unified policy whether escrow funding is allowed for this administrator", async () => {
+    await POST(new Request("https://paylore.test"), { params });
+
+    expect(mocks.denyPaidOnlyOperation).toHaveBeenCalledWith(
+      { tag: "db" }, "workspace-a", "payroll_escrow_funding", "organization_admin"
+    );
+  });
+
+  it("refuses escrow funding in Read-Only Archive before any Gas Tank or reserve work starts", async () => {
+    const { NextResponse } = await import("next/server");
+    mocks.denyPaidOnlyOperation.mockResolvedValue(
+      NextResponse.json({ error: "workspace_read_only" }, { status: 409 })
+    );
+
+    const response = await POST(new Request("https://paylore.test"), { params });
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual({ error: "workspace_read_only" });
+    expect(mocks.fundUnclaimedPayrollClaimEscrow).not.toHaveBeenCalled();
+  });
+
   it("does not allow contributors to fund an organization claim escrow", async () => {
     mocks.getWorkspaceForUser.mockResolvedValue({ role: "contributor" });
 
@@ -123,5 +156,6 @@ describe("payroll claim escrow funding route", () => {
 
     expect(response.status).toBe(403);
     expect(mocks.fundUnclaimedPayrollClaimEscrow).not.toHaveBeenCalled();
+    expect(mocks.denyPaidOnlyOperation).not.toHaveBeenCalled();
   });
 });

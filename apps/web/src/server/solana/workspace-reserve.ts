@@ -36,6 +36,7 @@ import {
 import { loadPayloreConfig } from "../config";
 import { withWorkspaceGasTankKey } from "../gas-tank";
 import { withWorkspaceReserveKey } from "../reserve";
+import { createBudgetedGasTankSigner } from "../archive-sponsor-budget";
 import {
   classifyReserveFundingState, hasApprovedConfidentialTransferAccount, verifyWorkspaceProgramState,
   type ReserveFundingState
@@ -565,6 +566,13 @@ async function withReserveContext<T>(
           if (feePayerSigner.address !== gasTank.address) {
             throw new WorkspaceReserveInitializationError("reserve_gas_tank_key_mismatch", 503);
           }
+          // Reserve funding is paid-only: the guard refuses to sign it in Archive.
+          feePayerSigner = createBudgetedGasTankSigner(feePayerSigner, {
+            db,
+            workspaceId,
+            operation: "reserve_funding",
+            operationKey: `workspace-reserve:${workspaceId}`
+          });
           return await run({ ...context, feePayerSigner, gasTankAddress: gasTank.address });
         });
       } catch (error) {

@@ -8,7 +8,6 @@ import {
   getWorkspaceDeletionState,
   getWorkspaceForUser,
   getWorkspacePayrollRun,
-  getWorkspaceSubscription,
   recordPayrollClaimSubmission,
   updateGasTankOperationAttempt
 } from "@paylore/database";
@@ -33,6 +32,7 @@ import {
   PayrollClaimEscrowError,
   preparePayrollClaimEscrowAccount
 } from "../../../../../../../../server/solana/payroll-claim-escrow";
+import { denyPaidOnlyOperation } from "../../../../../../../../server/workspace-entitlement";
 
 type RouteContext = {
   params: Promise<{ workspaceId: string; runId: string }>;
@@ -229,10 +229,8 @@ export async function POST(request: Request, { params }: RouteContext) {
     if (deletion?.deletionScheduledAt && !deletion.deletionCanceledAt) {
       return NextResponse.json({ error: "workspace_deletion_pending" }, { status: 409 });
     }
-    const subscription = await getWorkspaceSubscription(db, workspaceId);
-    if (subscription?.status !== "active" && subscription?.status !== "cancel_scheduled") {
-      return NextResponse.json({ error: "workspace_read_only" }, { status: 409 });
-    }
+    const archiveDenial = await denyPaidOnlyOperation(db, workspaceId, "payroll_finalize");
+    if (archiveDenial) return archiveDenial;
     const config = loadPayloreConfig();
     const programId = config.PAYLORE_PAYROLL_PROGRAM_ID;
     if (!programId) return NextResponse.json({ error: "payroll_program_not_configured" }, { status: 503 });

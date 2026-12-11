@@ -12,3 +12,4 @@ export * from "./repositories";
 export * from "./retention-policy";
 export * from "./gas-tank-operation-history";
 export * from "./reserve-funding-operation-policy";
+export * from "./archive-sponsor-budget";

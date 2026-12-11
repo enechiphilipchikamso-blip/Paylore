@@ -18,7 +18,8 @@ import {
   assertSimulationSucceeded,
   GasTankSponsorshipPolicyError,
   MAX_CONFIDENTIAL_ACCOUNT_SETUP_RENT_LAMPORTS,
-  MAX_SPONSORED_TRANSACTION_BYTES
+  MAX_SPONSORED_TRANSACTION_BYTES,
+  type DecodedSetupMessage
 } from "./gas-tank-sponsorship-policy";
 import { readSolanaRpc } from "./solana/rpc";
 
@@ -41,6 +42,12 @@ export async function inspectSponsoredConfidentialSetupTransaction(input: {
   gasTankAddress: string;
   balanceLamports: string;
   deferCostCheck?: boolean;
+  /**
+   * The allowlist for the sponsored family being relayed. Setup is the default; the
+   * close and cash-out families pass their own and the rent they may front.
+   */
+  assertMessage?: (message: DecodedSetupMessage) => { reservedRentLamports: bigint };
+  maxReservedRentLamports?: bigint;
 }): Promise<InspectedConfidentialSetupTransaction> {
   if (
     !input.transactionBase64 ||
@@ -91,25 +98,28 @@ export async function inspectSponsoredConfidentialSetupTransaction(input: {
     throw new GasTankSponsorshipPolicyError("confidential_setup_owner_signature_invalid");
   }
 
-  const { reservedRentLamports } = assertAllowedConfidentialAccountSetupMessage({
-    message: {
-      version: message.version,
-      staticAccounts: message.staticAccounts,
-      header: message.header,
-      instructions: message.instructions.map((instruction) => ({
-        programAddressIndex: instruction.programAddressIndex,
-        accountIndices: instruction.accountIndices,
-        data: instruction.data
-      })),
-      addressTableLookups: []
-    },
-    feePayerAddress: input.gasTankAddress,
-    ownerAddress: input.ownerAddress,
-    mintAddress: input.mintAddress,
-    tokenAccountAddress: input.tokenAccountAddress,
-    token2022ProgramAddress: input.token2022ProgramAddress
-  });
-  if (reservedRentLamports > MAX_CONFIDENTIAL_ACCOUNT_SETUP_RENT_LAMPORTS) {
+  const decodedMessage: DecodedSetupMessage = {
+    version: message.version,
+    staticAccounts: message.staticAccounts,
+    header: message.header,
+    instructions: message.instructions.map((instruction) => ({
+      programAddressIndex: instruction.programAddressIndex,
+      accountIndices: instruction.accountIndices,
+      data: instruction.data
+    })),
+    addressTableLookups: []
+  };
+  const { reservedRentLamports } = input.assertMessage
+    ? input.assertMessage(decodedMessage)
+    : assertAllowedConfidentialAccountSetupMessage({
+        message: decodedMessage,
+        feePayerAddress: input.gasTankAddress,
+        ownerAddress: input.ownerAddress,
+        mintAddress: input.mintAddress,
+        tokenAccountAddress: input.tokenAccountAddress,
+        token2022ProgramAddress: input.token2022ProgramAddress
+      });
+  if (reservedRentLamports > (input.maxReservedRentLamports ?? MAX_CONFIDENTIAL_ACCOUNT_SETUP_RENT_LAMPORTS)) {
     throw new GasTankSponsorshipPolicyError("confidential_setup_rent_limit_exceeded");
   }
 
@@ -147,6 +157,12 @@ export async function submitSponsoredConfidentialSetupTransaction(input: {
   gasTankAddress: string;
   gasTankPrivateKey: Uint8Array;
   feeLamports: bigint;
+  /**
+   * Runs once the Gas Tank signature exists and before anything is simulated or
+   * broadcast, so a caller can durably bind that signature to its Archive
+   * sponsor-budget reservation. If it throws, nothing is sent.
+   */
+  onSigned?: (signature: string) => Promise<void>;
 }): Promise<{ signature: string; feeLamports: string }> {
   const secretCopy = new Uint8Array(input.gasTankPrivateKey);
   try {
@@ -157,6 +173,7 @@ export async function submitSponsoredConfidentialSetupTransaction(input: {
     const signed = await partiallySignTransaction([sponsor.keyPair], input.transaction);
     const transactionSignature = String(getSignatureFromTransaction(signed));
     const wireBase64 = getBase64EncodedWireTransaction(signed);
+    if (input.onSigned) await input.onSigned(transactionSignature);
     const simulation = await readSolanaRpc<unknown>("simulateTransaction", [
       wireBase64,
       {

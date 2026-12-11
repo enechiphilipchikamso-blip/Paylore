@@ -6,6 +6,7 @@ import {
   WorkspaceLegalFooter,
   WorkspaceNavigation
 } from "../../../../components/workspace/WorkspaceNavigation";
+import { resolveNotificationDestination } from "../../../../server/notification-policy";
 import { getWorkspacePageContext } from "../../../../server/workspace-page-context";
 
 export const metadata: Metadata = {
@@ -51,7 +52,11 @@ export default async function WorkspaceNotificationsPage({
           category: notification.category,
           title: notification.title,
           body: notification.body,
-          destination: notification.destination,
+          destination: resolveNotificationDestination({
+            destination: notification.destination,
+            workspaceId,
+            role: context.workspace.role
+          }),
           readAt: notification.readAt?.toISOString() ?? null,
           createdAt: notification.createdAt.toISOString()
         }))}

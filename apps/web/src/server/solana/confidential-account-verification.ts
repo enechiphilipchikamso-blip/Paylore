@@ -19,7 +19,10 @@ const CLOSE_ACCOUNT = 9;
 
 export class ConfidentialAccountVerificationError extends Error {
   constructor(
-    readonly code: "confidential_account_not_ready" | "confidential_account_close_mismatch",
+    readonly code:
+      | "confidential_account_not_ready"
+      | "confidential_account_close_mismatch"
+      | "confidential_account_close_not_sponsored",
     message: string = code
   ) {
     super(message);
@@ -158,6 +161,12 @@ export async function verifyConfidentialAccountClose(
     signature: string;
     walletAddress: string;
     mintAddress: string;
+    /**
+     * Eligible CloseAccount is a Gas-Tank-sponsored action with no own-SOL fallback, so the
+     * finalized transaction must have been paid for by the workspace Gas Tank. A close the
+     * contributor paid for with their own wallet is not accepted as an offboarding close.
+     */
+    requiredFeePayerAddress: string;
   }
 ): Promise<string> {
   const tokenAccount = await expectedTokenAccount(
@@ -165,6 +174,9 @@ export async function verifyConfidentialAccountClose(
     input.mintAddress
   );
   const transaction = await getFinalizedTransaction(input.signature);
+  if (transaction.accountKeys[0] !== input.requiredFeePayerAddress) {
+    throw new ConfidentialAccountVerificationError("confidential_account_close_not_sponsored");
+  }
   const hasCloseInstruction = transaction.instructions.some(({ programId, accounts, data }) =>
     programId === TOKEN_2022_PROGRAM_ADDRESS &&
     data[0] === CLOSE_ACCOUNT &&

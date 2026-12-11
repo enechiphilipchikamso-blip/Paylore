@@ -71,7 +71,8 @@ export function WorkspaceNavigation({
 
       <WalletConnectionMonitor workspaceId={workspaceId} role={role} />
 
-      {showRetentionBanner ? (
+      {/* Retention and deletion notices are administration information: only administrators are shown them. */}
+      {showRetentionBanner && role === "organization_admin" ? (
         <WorkspaceRetentionBanner workspaceId={workspaceId} />
       ) : null}
     </header>

@@ -35,6 +35,7 @@ import {
 import { loadPayloreConfig } from "../config";
 import { withWorkspaceReserveKey } from "../reserve";
 import { withWorkspaceGasTankKey } from "../gas-tank";
+import { createBudgetedGasTankSigner } from "../archive-sponsor-budget";
 import { logServerFailure, logServerRejection } from "../server-error-log";
 import { verifyPayrollClaimTransaction } from "./payroll-program-verification";
 import { PayrollClaimVerificationError } from "./payroll-claim-verification-error";
@@ -484,6 +485,42 @@ async function readFinalizedClaimState(input: {
     escrowTokenAccount: input.escrowTokenAccount,
     escrowFunded: data[200] === 1
   };
+}
+
+/**
+ * Reads the finalized on-chain status of one payroll Claim PDA, checking that the
+ * account is the program-derived Claim PDA bound to this workspace, contributor,
+ * claim id, allocation commitment, amount commitment and escrow token account.
+ * The Archive qualification check relies on it: after the paid-through boundary
+ * only an allocation whose authoritative Claim PDA is still UNCLAIMED can keep
+ * using Gas Tank sponsorship. Throws when the account cannot be verified.
+ */
+export async function readPayrollAllocationClaimStatus(input: {
+  workspaceId: string;
+  programId: string;
+  authorityAddress: string;
+  contributorAddress: string;
+  claimAddress: string;
+  claimId: string;
+  allocationCommitment: string;
+  amountCommitment: string;
+  escrowTokenAccount: string;
+}): Promise<FinalizedClaimStatus> {
+  const { workspace } = await deriveWorkspaceReserve({
+    authority: input.authorityAddress, workspaceId: input.workspaceId, programId: input.programId
+  });
+  const state = await readFinalizedClaimState({
+    rpc: createSolanaRpc(rpcEndpoint()),
+    programId: input.programId,
+    workspace,
+    contributor: input.contributorAddress,
+    claim: input.claimAddress,
+    claimId: input.claimId,
+    allocationCommitment: input.allocationCommitment,
+    amountCommitment: input.amountCommitment,
+    escrowTokenAccount: input.escrowTokenAccount
+  });
+  return state.status;
 }
 
 async function verifyFinalizedSettlement(input: {
@@ -1204,7 +1241,17 @@ async function fundUnclaimedPayrollClaimEscrowWithinBudget(
       throw new PayrollConfidentialSettlementError("workspace_reserve_key_mismatch", 503);
     }
     return withWorkspaceGasTankKey(db, input.workspaceId, async (gasTankPrivateBytes) => {
-      const gasSigner = await createKeyPairSignerFromBytes(gasTankPrivateBytes);
+      // Escrow funding is paid-only payroll work: the guard refuses to sign it for
+      // an Archive workspace, so no Gas Tank SOL is spent there.
+      const gasSigner = createBudgetedGasTankSigner(
+        await createKeyPairSignerFromBytes(gasTankPrivateBytes),
+        {
+          db,
+          workspaceId: input.workspaceId,
+          operation: "payroll_escrow_funding",
+          operationKey: `payroll-escrow-funding:${input.allocationId}`
+        }
+      );
       const rpc = createSolanaRpc(rpcEndpoint());
       const gasBalance = await rpc.getBalance(gasSigner.address, { commitment: "confirmed" }).send();
       // @solana/kit returns lamports as a bigint; Number.isSafeInteger(bigint)
@@ -1662,7 +1709,18 @@ async function settleContributorPayrollAllocationWithinBudget(
       throw new PayrollConfidentialSettlementError("workspace_reserve_key_mismatch", 503);
     }
     return withWorkspaceGasTankKey(db, input.workspaceId, async (gasTankPrivateBytes) => {
-    const gasSigner = await createKeyPairSignerFromBytes(gasTankPrivateBytes);
+    // Every Gas Tank signature of a settlement (proof contexts, settlement,
+    // same-claim pending apply, cleanup) is metered against the frozen Archive
+    // budget when the workspace is in Archive; Active passes straight through.
+    const gasSigner = createBudgetedGasTankSigner(
+      await createKeyPairSignerFromBytes(gasTankPrivateBytes),
+      {
+        db,
+        workspaceId: input.workspaceId,
+        operation: "payroll_claim_settlement",
+        operationKey: `payroll-claim-settlement:${input.allocationId}`
+      }
+    );
     const rpc = createSolanaRpc(rpcEndpoint());
     const gasBalance = await rpc.getBalance(gasSigner.address, { commitment: "confirmed" }).send();
     // @solana/kit returns lamports as a bigint; Number.isSafeInteger(bigint)

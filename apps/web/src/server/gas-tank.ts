@@ -15,7 +15,7 @@ import {
 import {
   createWorkspaceGasTank,
   createWorkspaceLedgerEntry,
-  createWorkspaceNotificationForFinanceMembers,
+  createWorkspaceNotificationForAdministrators,
   getWorkspaceGasTank,
   restoreWorkspaceGasTank,
   updateWorkspaceGasTankBalance,
@@ -33,6 +33,7 @@ import { inspectGasTankFundingTransaction } from "./gas-tank-policy";
 import { isExpectedGasTankFundingMessage } from "../components/workspace/gas-tank-funding-transaction";
 import { SOLANA_MAX_TRANSACTION_BYTES } from "../components/workspace/gas-tank-funding-programs";
 import { configuredRpcEndpoint } from "./solana/rpc-configured";
+import { assertGasTankTopUpAllowed, assertWorkspaceActiveForPaidOperation } from "./workspace-entitlement";
 
 
 export class GasTankFundingSubmissionError extends Error {
@@ -61,6 +62,7 @@ export async function initializeWorkspaceGasTank(
   db: Database,
   workspaceId: string
 ) {
+  await assertWorkspaceActiveForPaidOperation(db, workspaceId, "gas_tank_initialize");
   const envelopeKey = requireGasTankEnvelopeKey();
   const existing = await getWorkspaceGasTank(db, workspaceId);
   if (existing) {
@@ -138,6 +140,7 @@ export async function verifyAndRestoreWorkspaceGasTank(
   db: Database,
   workspaceId: string
 ) {
+  await assertWorkspaceActiveForPaidOperation(db, workspaceId, "gas_tank_initialize");
   const existing = await getWorkspaceGasTank(db, workspaceId);
   if (!existing) {
     throw new Error("The workspace Gas Tank is not initialized.");
@@ -199,6 +202,7 @@ export async function verifyWorkspaceGasTankFunding(
     expectedLamports: string;
   }
 ) {
+  await assertGasTankTopUpAllowed(db, input.workspaceId);
   const gasTank = await getWorkspaceGasTank(db, input.workspaceId);
   if (!gasTank) {
     return { status: "invalid" as const };
@@ -256,10 +260,12 @@ export async function verifyWorkspaceGasTankFunding(
     transactionSignature: input.signature,
     metadata: { asset: "SOL" }
   });
-  await createWorkspaceNotificationForFinanceMembers(db, {
+  // Gas Tank funding outcomes are administration information: Organization
+  // Administrators only, never Finance/Auditor or Contributor members.
+  await createWorkspaceNotificationForAdministrators(db, {
     workspaceId: input.workspaceId,
     eventKey: `gas-tank-funding:${input.signature}`,
-    category: "gas_operations",
+    category: "Gas Tank & Network Operations",
     title: "Gas Tank funded",
     body: "A finalized manual funding transaction was recorded for this workspace Gas Tank.",
     destination: `/workspace/${input.workspaceId}/gas-tank`
@@ -296,6 +302,7 @@ export async function submitWorkspaceGasTankFunding(
     expectedLamports: string;
   }
 ): Promise<{ status: "submitted" | "unconfirmed"; signature: string }> {
+  await assertGasTankTopUpAllowed(db, input.workspaceId);
   const gasTank = await getWorkspaceGasTank(db, input.workspaceId);
   if (!gasTank) {
     throw new GasTankFundingSubmissionError("gas_tank_not_initialized");

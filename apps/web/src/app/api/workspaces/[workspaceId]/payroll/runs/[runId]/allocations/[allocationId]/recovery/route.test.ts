@@ -16,13 +16,37 @@ const mocks = vi.hoisted(() => {
     getSessionState: vi.fn(),
     getWorkspaceForUser: vi.fn(),
     getPayrollClaimEscrow: vi.fn(),
-    recoverPayrollAllocation: vi.fn()
+    getWorkspacePayrollRun: vi.fn(),
+    recoverPayrollAllocation: vi.fn(),
+    authorizeSponsoredAllocationOperation: vi.fn(),
+    readArchiveBudgetRemaining: vi.fn(),
+    notifyArchiveObligationNeedsRenewal: vi.fn(),
+    MockArchiveSponsorBudgetError: class extends Error {
+      constructor(readonly code: string) {
+        super(code);
+      }
+    }
   };
 });
 
 vi.mock("@paylore/database", () => ({
   getWorkspaceForUser: mocks.getWorkspaceForUser,
-  getPayrollClaimEscrow: mocks.getPayrollClaimEscrow
+  getPayrollClaimEscrow: mocks.getPayrollClaimEscrow,
+  getWorkspacePayrollRun: mocks.getWorkspacePayrollRun
+}));
+
+vi.mock("../../../../../../../../../../server/sponsored-allocation-policy", () => ({
+  ARCHIVE_ALLOCATION_PREFLIGHT_LAMPORTS: 20_000_000n,
+  authorizeSponsoredAllocationOperation: mocks.authorizeSponsoredAllocationOperation
+}));
+
+vi.mock("../../../../../../../../../../server/archive-sponsor-budget", () => ({
+  ArchiveSponsorBudgetError: mocks.MockArchiveSponsorBudgetError,
+  readArchiveBudgetRemaining: mocks.readArchiveBudgetRemaining
+}));
+
+vi.mock("../../../../../../../../../../server/archive-obligation-notice", () => ({
+  notifyArchiveObligationNeedsRenewal: mocks.notifyArchiveObligationNeedsRenewal
 }));
 
 vi.mock("../../../../../../../../../../server/session", () => ({
@@ -86,6 +110,16 @@ describe("payroll recovery route", () => {
       status: "recovered",
       signature: "recovery-signature"
     });
+    mocks.getWorkspacePayrollRun.mockResolvedValue({
+      allocations: [{ id: "allocation-a", status: "unclaimed" }]
+    });
+    mocks.authorizeSponsoredAllocationOperation.mockResolvedValue({
+      entitlement: "active",
+      decision: { allowed: true, entitlement: "active", sponsorship: null },
+      assessment: null
+    });
+    mocks.readArchiveBudgetRemaining.mockResolvedValue(null);
+    mocks.notifyArchiveObligationNeedsRenewal.mockResolvedValue(undefined);
   });
 
   it("restores the existing admin recovery attempt without exposing custody fields", async () => {
@@ -232,6 +266,84 @@ describe("payroll recovery route", () => {
     const response = await POST(request({ reason: "payroll_correction" }), { params: routeContext.params });
     expect(response.status).toBe(403);
     expect(mocks.recoverPayrollAllocation).not.toHaveBeenCalled();
+    expect(mocks.authorizeSponsoredAllocationOperation).not.toHaveBeenCalled();
   });
 
+  describe("Active versus Read-Only Archive", () => {
+    const archiveDecision = (allowed: boolean, code?: string) => ({
+      entitlement: "archive" as const,
+      decision: allowed
+        ? { allowed: true as const, entitlement: "archive" as const, sponsorship: null }
+        : { allowed: false as const, entitlement: "archive" as const, code },
+      assessment: null
+    });
+
+    it("asks the unified policy about the administrator and the allocation's own beneficiary", async () => {
+      await POST(request({ reason: "payroll_correction" }), { params: routeContext.params });
+      expect(mocks.authorizeSponsoredAllocationOperation).toHaveBeenCalledWith({}, {
+        workspaceId: "workspace-a",
+        role: "organization_admin",
+        operation: "payroll_recovery",
+        runId: "run-a",
+        allocationId: "allocation-a",
+        beneficiary: null
+      });
+      expect(mocks.readArchiveBudgetRemaining).not.toHaveBeenCalled();
+      expect(mocks.recoverPayrollAllocation).toHaveBeenCalledOnce();
+    });
+
+    it("recovers a qualifying pre-expiry allocation from the frozen Archive budget", async () => {
+      mocks.authorizeSponsoredAllocationOperation.mockResolvedValue(archiveDecision(true));
+      mocks.readArchiveBudgetRemaining.mockResolvedValue(20_000_000n);
+      const response = await POST(request({ reason: "payroll_correction" }), { params: routeContext.params });
+      expect(response.status).toBe(200);
+      expect(mocks.recoverPayrollAllocation).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ["archive_allocation_not_qualifying"],
+      ["archive_evidence_unavailable"]
+    ])("fails closed in Archive when the allocation is refused (%s)", async (code) => {
+      mocks.authorizeSponsoredAllocationOperation.mockResolvedValue(archiveDecision(false, code));
+      const response = await POST(request({ reason: "payroll_correction" }), { params: routeContext.params });
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toEqual({ error: code });
+      expect(mocks.recoverPayrollAllocation).not.toHaveBeenCalled();
+    });
+
+    it.each([[0n], [19_999_999n], [null]])(
+      "refuses Archive recovery the frozen budget cannot cover (%s) and tells the administrator renewal is needed",
+      async (remaining) => {
+        mocks.authorizeSponsoredAllocationOperation.mockResolvedValue(archiveDecision(true));
+        mocks.readArchiveBudgetRemaining.mockResolvedValue(remaining);
+        const response = await POST(request({ reason: "payroll_correction" }), { params: routeContext.params });
+        expect(response.status).toBe(409);
+        await expect(response.json()).resolves.toMatchObject({ error: "archive_budget_exhausted" });
+        expect(mocks.recoverPayrollAllocation).not.toHaveBeenCalled();
+        expect(mocks.notifyArchiveObligationNeedsRenewal).toHaveBeenCalledWith({}, { workspaceId: "workspace-a" });
+      }
+    );
+
+    it("still reports an allocation that is already recovered, without any sponsorship gate", async () => {
+      mocks.getWorkspacePayrollRun.mockResolvedValue({
+        allocations: [{ id: "allocation-a", status: "recovered" }]
+      });
+      mocks.recoverPayrollAllocation.mockResolvedValue({ status: "already_reconciled", signature: "sig" });
+      const response = await POST(request({ reason: "payroll_correction" }), { params: routeContext.params });
+      expect(response.status).toBe(200);
+      expect(mocks.authorizeSponsoredAllocationOperation).not.toHaveBeenCalled();
+    });
+
+    it("stops and notifies when the frozen budget runs out part-way through a recovery", async () => {
+      mocks.authorizeSponsoredAllocationOperation.mockResolvedValue(archiveDecision(true));
+      mocks.readArchiveBudgetRemaining.mockResolvedValue(50_000_000n);
+      mocks.recoverPayrollAllocation.mockRejectedValueOnce(
+        new mocks.MockArchiveSponsorBudgetError("archive_budget_exhausted")
+      );
+      const response = await POST(request({ reason: "payroll_correction" }), { params: routeContext.params });
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({ error: "archive_budget_exhausted", retryable: false });
+      expect(mocks.notifyArchiveObligationNeedsRenewal).toHaveBeenCalledWith({}, { workspaceId: "workspace-a" });
+    });
+  });
 });

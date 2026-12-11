@@ -47,6 +47,7 @@ import {
 import { loadPayloreConfig } from "../config";
 import { withWorkspaceReserveKey } from "../reserve";
 import { withWorkspaceGasTankKey } from "../gas-tank";
+import { createBudgetedGasTankSigner } from "../archive-sponsor-budget";
 import {
   generateReserveKeypair,
   openReserveKey,
@@ -334,7 +335,17 @@ export async function preparePayrollClaimEscrowAccount(
         throw new PayrollClaimEscrowError("payroll_claim_escrow_key_mismatch", 503);
       }
       return await withWorkspaceGasTankKey(db, input.workspaceId, async (gasTankPrivateKey) => {
-      const gasTankSigner = await createKeyPairSignerFromBytes(gasTankPrivateKey);
+      // Escrow preparation is paid-only payroll work: every signature goes through
+      // the budget guard so an Archive workspace can never spend Gas Tank SOL here.
+      const gasTankSigner = createBudgetedGasTankSigner(
+        await createKeyPairSignerFromBytes(gasTankPrivateKey),
+        {
+          db,
+          workspaceId: input.workspaceId,
+          operation: "payroll_escrow_funding",
+          operationKey: `payroll-claim-escrow-setup:${input.allocationId}`
+        }
+      );
       const balance = await createSolanaRpc(rpcEndpoint()).getBalance(gasTankSigner.address, { commitment: "confirmed" }).send();
       if (balance.value <= 0) throw new PayrollClaimEscrowError("gas_tank_insufficient_balance", 409);
       const rpc = createSolanaRpc(rpcEndpoint());

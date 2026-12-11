@@ -54,6 +54,8 @@ const cashOut = {
   mint: "wrapped-usdc-mint",
   sourceTokenAccount: "contributor-confidential-account",
   destinationTokenAccount: "contributor-confidential-account",
+  feePayerAddress: "WorkspaceGasTank1111111111111111111111111111",
+  feePayerKind: "workspace_gas_tank" as const,
   now
 };
 
@@ -175,6 +177,8 @@ describe("verified public cash-out ledger entries", () => {
         contributorWalletAddress: cashOut.contributorWalletAddress,
         sourceTokenAccount: cashOut.sourceTokenAccount,
         destinationTokenAccount: cashOut.destinationTokenAccount,
+        feePayerAddress: cashOut.feePayerAddress,
+        feePayerKind: "workspace_gas_tank",
         balanceDeltaVerified: true,
         valueTransferred: true
       }
@@ -246,6 +250,8 @@ describe("verified public cash-out ledger entries", () => {
         contributorWalletAddress: cashOut.contributorWalletAddress,
         sourceTokenAccount: cashOut.sourceTokenAccount,
         destinationTokenAccount: cashOut.destinationTokenAccount,
+        feePayerAddress: cashOut.feePayerAddress,
+        feePayerKind: cashOut.feePayerKind,
         balanceDeltaVerified: true,
         valueTransferred: true
       }
@@ -274,6 +280,78 @@ describe("verified public cash-out ledger entries", () => {
       eventKey: `public-cash-out:confidential_withdrawal:${cashOut.signature}`,
       title: "Contributor token withdrawal finalized"
     }));
+  });
+
+  it("records a contributor-paid cash-out as contributor-paid, never as sponsored", async () => {
+    const fake = fakeDatabase(
+      [[{
+        id: "contributor-a",
+        identityWalletAddress: cashOut.contributorWalletAddress,
+        lifecycle: "active"
+      }]],
+      [[{ id: "entry-1" }]]
+    );
+    await expect(recordVerifiedPublicCashOutLedger(fake.db, {
+      ...cashOut,
+      feePayerAddress: cashOut.contributorWalletAddress,
+      feePayerKind: "contributor_wallet"
+    })).resolves.toEqual({ status: "finalized" });
+    expect(fake.writes.map((write) => write.value)).toContainEqual(expect.objectContaining({
+      category: "cash_out",
+      metadata: expect.objectContaining({
+        feePayerAddress: cashOut.contributorWalletAddress,
+        feePayerKind: "contributor_wallet"
+      })
+    }));
+  });
+
+  it("treats a replay that names a different fee payer as a conflict, but still accepts older entries without one", async () => {
+    const existing = (metadata: Record<string, unknown>) => ({
+      entryType: "confidential_balance_withdrawal",
+      status: "finalized",
+      amountBaseUnits: cashOut.amountBaseUnits,
+      mint: cashOut.mint,
+      referenceType: "contributor",
+      referenceId: cashOut.contributorId,
+      transactionSignature: cashOut.signature,
+      metadata: {
+        contributorWalletAddress: cashOut.contributorWalletAddress,
+        sourceTokenAccount: cashOut.sourceTokenAccount,
+        destinationTokenAccount: cashOut.destinationTokenAccount,
+        balanceDeltaVerified: true,
+        valueTransferred: true,
+        ...metadata
+      }
+    });
+    const contributor = [{
+      id: "contributor-a",
+      identityWalletAddress: cashOut.contributorWalletAddress,
+      lifecycle: "active"
+    }];
+
+    const relabelled = fakeDatabase([
+      contributor,
+      [existing({ feePayerAddress: cashOut.contributorWalletAddress, feePayerKind: "contributor_wallet" })]
+    ], [[]]);
+    await expect(recordVerifiedPublicCashOutLedger(relabelled.db, cashOut)).resolves.toEqual({ status: "conflict" });
+
+    const legacy = fakeDatabase([
+      contributor,
+      [existing({})],
+      [], []
+    ], [[]]);
+    await expect(recordVerifiedPublicCashOutLedger(legacy.db, cashOut)).resolves.toEqual({ status: "duplicate" });
+  });
+
+  it("refuses to record a cash-out whose fee payer is missing or unclassified", async () => {
+    const fake = fakeDatabase([]);
+    await expect(recordVerifiedPublicCashOutLedger(fake.db, {
+      ...cashOut, feePayerAddress: ""
+    })).rejects.toThrow("The verified public cash-out ledger input is invalid.");
+    await expect(recordVerifiedPublicCashOutLedger(fake.db, {
+      ...cashOut, feePayerKind: "sponsored" as never
+    })).rejects.toThrow("The verified public cash-out ledger input is invalid.");
+    expect(fake.tx.select).not.toHaveBeenCalled();
   });
 
   it("rejects malformed and out-of-range public amounts before touching the database", async () => {

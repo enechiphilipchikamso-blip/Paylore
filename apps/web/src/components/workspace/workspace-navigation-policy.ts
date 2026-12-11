@@ -30,7 +30,10 @@ export function getWorkspaceNavigationGroups(
       { label: "Billing", href: `${base}/billing` },
       { label: "Ledger", href: `${base}/ledger` },
       { label: "Notifications", href: `${base}/notifications` },
-      { label: "Gas Tank", href: `${base}/gas-tank` }
+      // The Gas Tank balance, funding and Archive budget are administrator-only.
+      ...(role === "organization_admin"
+        ? [{ label: "Gas Tank", href: `${base}/gas-tank` }]
+        : [])
     ]
   });
 

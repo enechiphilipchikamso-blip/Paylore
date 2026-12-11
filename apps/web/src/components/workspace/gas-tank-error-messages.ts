@@ -69,7 +69,21 @@ const GAS_TANK_ERROR_MESSAGES: Record<string, string> = {
   payroll_mint_not_configured:
     "The wrapped-USDC mint is not configured for this deployment.",
   workspace_read_only:
-    "The workspace subscription is not active, so sponsored operations are paused. Renew the workspace, then retry.",
+    "This workspace is a Read-Only Archive, so new paid operations are paused. Renew the workspace to restore Active status, then retry.",
+  gas_tank_top_up_unavailable_in_archive:
+    "This workspace is a Read-Only Archive, so the Gas Tank cannot be topped up. Renew the workspace to restore Active status and Gas Tank funding.",
+  archive_allocation_not_qualifying:
+    "This allocation does not qualify for Read-Only Archive handling: only a payroll allocation finalized before the paid-through date and still unclaimed qualifies. Renew the workspace to continue.",
+  archive_evidence_unavailable:
+    "The on-chain claim could not be verified right now, so nothing was signed and the obligation stays unresolved. Retry shortly.",
+  archive_budget_exhausted:
+    "The frozen Archive Gas Tank budget cannot cover this transaction. Paylore does not top up the Gas Tank in Read-Only Archive. Renew the workspace to restore Active status and Gas Tank funding, then retry.",
+  archive_budget_unavailable:
+    "The frozen Archive Gas Tank budget is not available yet, so nothing was signed. Retry shortly; if it persists, renew the workspace.",
+  archive_reservation_unavailable:
+    "The Archive Gas Tank budget could not be reserved for this transaction, so nothing was signed. Retry shortly.",
+  archive_operation_not_sponsorable:
+    "This operation is not available in Read-Only Archive and nothing was signed. Renew the workspace to restore Active status.",
   workspace_deletion_pending:
     "This workspace is scheduled for deletion, so sponsored operations are paused.",
   workspace_access_denied:
@@ -122,6 +136,24 @@ const GAS_TANK_ERROR_MESSAGES: Record<string, string> = {
     "The sponsored account setup failed on-chain. You can retry.",
   confidential_account_already_ready:
     "Your confidential account is already set up.",
+
+  // Contributor close and cash-out relays (the same relay also serves setup above).
+  sponsored_relay_pending:
+    "The sponsored transaction is still awaiting network finality. Wait for it to finish and refresh before trying again.",
+  sponsored_relay_conflict:
+    "Another sponsored request for your wallet is already in progress. Wait for it to finish, then try again.",
+  sponsored_relay_blockhash_expired:
+    "The sponsored transaction expired before it was sent. Nothing moved. Try again to prepare a fresh transaction.",
+  sponsored_relay_transaction_failed:
+    "The sponsored transaction failed on Solana. Nothing moved. You can try again.",
+  sponsored_relay_unavailable:
+    "The sponsored transaction could not be completed or confirmed. If it was sent, Paylore reconciles it on its own; refresh before trying again.",
+  invalid_sponsorship_request:
+    "The sponsored request was not in the expected format, so nothing was signed. Reload the page and retry.",
+  confidential_account_close_not_eligible:
+    "This account cannot be closed while qualifying compensation obligations remain.",
+  confidential_account_close_not_sponsored:
+    "This account closure was not paid for through workspace sponsorship, so Paylore cannot accept it as your departure closure. Please contact your workspace administrator.",
   workspace_busy:
     "Another payroll claim or recovery is being reconciled for this workspace. Retry after it finishes.",
   workspace_reserve_not_initialized:
@@ -268,26 +300,58 @@ const GAS_TANK_ERROR_MESSAGES: Record<string, string> = {
 
 /** Codes a contributor cannot resolve; a workspace administrator must act. */
 const ADMINISTRATOR_ACTION_CODES = new Set([
-  "gas_tank_not_initialized",
-  "gas_tank_insufficient_balance",
-  "gas_tank_daily_sponsorship_limit",
-  "workspace_read_only",
   "workspace_reserve_not_initialized",
   "reserve_confidential_balance_insufficient",
   "reserve_account_requires_mint_authority_approval",
   "payroll_claim_creation_unverified"
 ]);
 
+/**
+ * The one message a contributor sees when company sponsorship cannot proceed,
+ * whatever the reason. Subscription state, Archive state, the paid-through date,
+ * and Gas Tank balance or funding are workspace administration information a
+ * contributor must not be able to infer, so unavailable and insufficient share
+ * this text exactly.
+ */
+export const CONTRIBUTOR_SPONSORSHIP_UNAVAILABLE_MESSAGE =
+  "Workspace sponsorship is unavailable right now. Please contact your workspace administrator.";
+
+/**
+ * Cash-out is the only sponsored action a contributor may pay for with their own
+ * SOL, and only after choosing to. This is the exact prompt shown when the Gas
+ * Tank cannot pay for it.
+ */
+export const CASH_OUT_OWN_WALLET_FALLBACK_MESSAGE =
+  "Workspace sponsorship is unavailable or has insufficient SOL. You can pay the network fee with your connected wallet to continue.";
+
+/** Server codes that all mean "sponsorship is not available" and reveal nothing more to a contributor. */
+const NEUTRAL_SPONSORSHIP_CODES = new Set([
+  "sponsorship_unavailable",
+  "workspace_read_only",
+  "gas_tank_not_initialized",
+  "gas_tank_insufficient_balance",
+  "gas_tank_daily_sponsorship_limit",
+  "archive_allocation_not_qualifying",
+  "archive_evidence_unavailable",
+  "archive_budget_exhausted",
+  "archive_budget_unavailable",
+  "archive_reservation_unavailable",
+  "archive_operation_not_sponsorable",
+  "gas_tank_top_up_unavailable_in_archive"
+]);
+
+/** True for every server code that means "sponsorship is not available" and nothing more. */
+export function isNeutralSponsorshipCode(code: string | null | undefined): boolean {
+  return Boolean(code && NEUTRAL_SPONSORSHIP_CODES.has(code));
+}
+
 /** Contributor-facing wording: fees are company-sponsored and Paylore never charges the contributor wallet instead. */
 export function describeContributorSponsoredError(
   code: string | null | undefined,
   httpStatus?: number
 ): string {
-  if (code === "gas_tank_insufficient_balance") {
-    return "The workspace Gas Tank needs SOL before this company-sponsored step can run. Ask a workspace administrator to fund it; Paylore will not charge your wallet instead.";
-  }
-  if (code === "gas_tank_not_initialized") {
-    return "The workspace Gas Tank is not set up yet. Ask a workspace administrator to set it up; Paylore will not charge your wallet instead.";
+  if (code && NEUTRAL_SPONSORSHIP_CODES.has(code)) {
+    return CONTRIBUTOR_SPONSORSHIP_UNAVAILABLE_MESSAGE;
   }
   const text = describeGasTankError(code, httpStatus);
   return code && ADMINISTRATOR_ACTION_CODES.has(code)

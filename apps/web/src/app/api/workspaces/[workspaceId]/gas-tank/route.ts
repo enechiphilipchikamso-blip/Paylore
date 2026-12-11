@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
   getWorkspaceDeletionState,
   getWorkspaceForUser,
-  getWorkspaceSubscription
+  listGasTankUnsolicitedInbound
 } from "@paylore/database";
 import { clearSessionCookie, getSessionState } from "../../../../../server/session";
 import { assertSameOrigin, RequestSecurityError } from "../../../../../server/security";
@@ -18,6 +18,13 @@ import {
 } from "../../../../../server/gas-tank";
 import { readSolanaRpc } from "../../../../../server/solana/rpc";
 import { logServerFailure } from "../../../../../server/server-error-log";
+import {
+  authorizeWorkspaceOperation,
+  operationDenialResponse,
+  readWorkspaceEntitlement,
+  WorkspaceArchiveOperationDeniedError
+} from "../../../../../server/workspace-entitlement";
+import { readArchiveBudgetOverview } from "../../../../../server/archive-sponsor-budget";
 
 const fundingLamports = z
   .string()
@@ -72,7 +79,10 @@ async function authorize(workspaceId: string) {
     session.session.userId,
     workspaceId
   );
-  if (!membership || membership.role === "contributor") {
+  // Gas Tank balance, funding, low-balance state, the frozen Archive budget and
+  // unsolicited inbound activity are administration information. Finance/Auditor
+  // and Contributor members never receive them, from this API or any other.
+  if (!membership || membership.role !== "organization_admin") {
     return {
       response: NextResponse.json(
         { error: "workspace_access_denied" },
@@ -91,10 +101,22 @@ export async function GET(
   const access = await authorize(workspaceId);
   if ("response" in access) return access.response!;
   try {
+    // Viewing balance, history and the Archive budget is allowed in both states.
+    const view = await authorizeWorkspaceOperation(access.db, {
+      workspaceId,
+      role: "organization_admin",
+      request: { kind: "gas_tank_view" }
+    });
+    if (!view.decision.allowed) return operationDenialResponse(view.decision);
     const gasTank = await getWorkspaceGasTankSnapshot(
       access.db,
       workspaceId
     );
+    const archive = view.entitlement === "archive";
+    const [archiveBudget, unsolicitedInbound] = await Promise.all([
+      archive ? readArchiveBudgetOverview(access.db, workspaceId) : Promise.resolve({ state: "not_archive" as const }),
+      listGasTankUnsolicitedInbound(access.db, workspaceId)
+    ]);
     return NextResponse.json({
       gasTank: gasTank
         ? {
@@ -105,7 +127,15 @@ export async function GET(
             lastActivityAt: gasTank.lastActivityAt,
             updatedAt: gasTank.updatedAt
           }
-        : null
+        : null,
+      entitlement: view.entitlement,
+      archiveBudget,
+      unsolicitedInbound: unsolicitedInbound.map((entry) => ({
+        signature: entry.signature,
+        lamports: entry.lamports,
+        source: entry.source,
+        recordedAt: entry.recordedAt
+      }))
     });
   } catch (error) {
     logServerFailure("gas_tank_snapshot_failed", error);
@@ -165,16 +195,17 @@ export async function POST(
         );
       }
     }
-    const subscription = await getWorkspaceSubscription(
-      access.db,
-      workspaceId
-    );
-    if (
-      subscription?.status !== "active" &&
-      subscription?.status !== "cancel_scheduled"
-    ) {
-      return NextResponse.json({ error: "workspace_read_only" }, { status: 409 });
-    }
+    // One server-authoritative policy decision per action. Funding the Gas Tank
+    // (preparing, submitting or verifying a top-up) is refused in Read-Only
+    // Archive for every reason; initialization and backup restore are paid-only.
+    const { decision } = await authorizeWorkspaceOperation(access.db, {
+      workspaceId,
+      role: "organization_admin",
+      request: parsed.data.action === "initialize" || parsed.data.action === "restore"
+        ? { kind: "paid_only", operation: "gas_tank_initialize" }
+        : { kind: "gas_tank_top_up" }
+    });
+    if (!decision.allowed) return operationDenialResponse(decision);
 
     if (parsed.data.action === "initialize") {
       const result = await initializeWorkspaceGasTank(access.db, workspaceId);
@@ -262,6 +293,9 @@ export async function POST(
   } catch (error) {
     if (error instanceof RequestSecurityError) {
       return NextResponse.json({ error: "request_not_allowed" }, { status: 403 });
+    }
+    if (error instanceof WorkspaceArchiveOperationDeniedError) {
+      return NextResponse.json({ error: error.code }, { status: 409 });
     }
     if (
       error instanceof Error &&

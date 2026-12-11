@@ -12,6 +12,12 @@ import {
   describeContributorSponsoredError
 } from "./gas-tank-error-messages";
 import { describeClientError } from "./client-error-message";
+import {
+  describeCashOutFeePayer,
+  resolveSponsoredCashOutPayer,
+  runCashOutWithFeePayerChoice
+} from "./cash-out-fee-payer";
+import { describeSponsoredFlowError } from "./sponsored-relay-client";
 import { assertConfidentialWithdrawalAvailable } from "./confidential-balance-policy";
 import {
   describeAmountIssue,
@@ -523,14 +529,30 @@ export function ContributorCompensation({
           setMessage({ state: "partial", text: "Unwrap canceled. No transaction was submitted." });
           return;
         }
-        await verifyWrappedUsdcUnwrapCompatibility(wallet, mint, circleMint, tokenWrapProgramId, amount);
-        if (!window.confirm(`Read-only compatibility checks and simulation succeeded for the exact unwrap plan. Unwrap ${formatUsdc(amount)} public wrapped USDC to Circle USDC? The amount and transaction are public on Solana.`)) {
+        // The Gas Tank pays first. Each payer gets its own compatibility simulation and a
+        // freshly built transaction, so nothing signed for one is ever reused for the other.
+        const outcome = await runCashOutWithFeePayerChoice({
+          resolvePayer: () => resolveSponsoredCashOutPayer({
+            workspaceId,
+            mintAddress: mint,
+            walletCanPartiallySign: Boolean(wallet.signTransaction)
+          }),
+          confirmOwnWallet: (text) => window.confirm(text),
+          attempt: async (payer) => {
+            await verifyWrappedUsdcUnwrapCompatibility(wallet, mint, circleMint, tokenWrapProgramId, amount, payer);
+            if (!window.confirm(`Read-only compatibility checks and simulation succeeded for the exact unwrap plan. Unwrap ${formatUsdc(amount)} public wrapped USDC to Circle USDC? The amount and transaction are public on Solana.`)) {
+              return null;
+            }
+            return unwrapWrappedUsdcToCircleUsdc(
+              wallet, mint, circleMint, tokenWrapProgramId, amount, payer
+            );
+          }
+        });
+        if (outcome.status === "cancelled") {
           setMessage({ state: "partial", text: "Unwrap canceled. No transaction was submitted." });
           return;
         }
-        const result = await unwrapWrappedUsdcToCircleUsdc(
-          wallet, mint, circleMint, tokenWrapProgramId, amount
-        );
+        const result = outcome.result;
         const ledgerRecorded = await recordCashOutLedger(
           "circle_usdc_unwrap", result.signature, amount.toString()
         );
@@ -538,7 +560,7 @@ export function ContributorCompensation({
         if (!ledgerRecorded) return;
         setMessage({
           state: "success",
-          text: `Token Wrap finalized. Circle USDC was released to ${result.recipientTokenAccount} and recorded in the workspace ledger. The transaction is public on Solana: ${result.signature}`
+          text: `Token Wrap finalized. Circle USDC was released to ${result.recipientTokenAccount} and recorded in the workspace ledger. ${describeCashOutFeePayer(outcome.payer)} The transaction is public on Solana: ${result.signature}`
         });
         return;
       }
@@ -559,13 +581,32 @@ export function ContributorCompensation({
         setMessage({ state: "partial", text: "Withdrawal canceled. No transaction was submitted." });
         return;
       }
-      const signatures = await withdrawConfidentialBalance(
-        wallet,
-        mint,
-        currentAccount.tokenAccountAddress,
-        amount,
-        6
-      );
+      // The Gas Tank pays first. Only if it cannot is the contributor offered their own
+      // wallet, and choosing it rebuilds the withdrawal from scratch.
+      const outcome = await runCashOutWithFeePayerChoice({
+        resolvePayer: () => resolveSponsoredCashOutPayer({
+          workspaceId,
+          mintAddress: mint,
+          walletCanPartiallySign: Boolean(wallet.signTransaction)
+        }),
+        confirmOwnWallet: (text) => window.confirm(text),
+        attempt: (payer) => withdrawConfidentialBalance(
+          wallet,
+          mint,
+          currentAccount.tokenAccountAddress,
+          amount,
+          6,
+          payer
+        )
+      });
+      if (outcome.status === "cancelled") {
+        setMessage({
+          state: "partial",
+          text: "Withdrawal canceled. Your balance was not changed and your wallet was not charged."
+        });
+        return;
+      }
+      const signatures = outcome.result;
       const transactionSignature = signatures.at(-1);
       if (!transactionSignature) throw new Error("The confidential withdrawal did not return a transaction signature.");
       const ledgerRecorded = await recordCashOutLedger(
@@ -575,7 +616,7 @@ export function ContributorCompensation({
       if (!ledgerRecorded) return;
       setMessage({
         state: "success",
-        text: `Confidential withdrawal finalized and recorded in the workspace ledger. This credits public wrapped-USDC, not Circle USDC. The transaction is public on Solana. Transaction: ${transactionSignature}`
+        text: `Confidential withdrawal finalized and recorded in the workspace ledger. This credits public wrapped-USDC, not Circle USDC. ${describeCashOutFeePayer(outcome.payer)} The transaction is public on Solana. Transaction: ${transactionSignature}`
       });
     } catch (error) {
       setMessage({
@@ -632,6 +673,8 @@ export function ContributorCompensation({
       const wallet = await findAuthenticatedWallet(walletAddress);
       if (currentAccount?.status === "ready" && !transactionSignature) {
         if (!mint) throw new Error("The configured confidential mint is unavailable.");
+        // The workspace Gas Tank pays for this closure or it does not happen: there is no
+        // own-wallet path here. Any rent the closed account returns goes to this wallet.
         const signatures = await closeConfidentialAccount(
           wallet,
           mint,
@@ -640,7 +683,8 @@ export function ContributorCompensation({
             ownerWalletAddress: currentAccount.ownerWalletAddress,
             accountStatus: currentAccount.status,
             hasOpenAllocations
-          }
+          },
+          workspaceId
         );
         transactionSignature = signatures.at(-1) ?? null;
         setCloseSignature(transactionSignature);
@@ -662,7 +706,9 @@ export function ContributorCompensation({
         throw new Error(
           result.error === "outstanding_compensation_obligation"
             ? "Workspace access cannot be removed while qualifying compensation obligations remain. Contact the workspace administrator."
-            : "The close transaction is not yet reconciled. Keep its transaction reference and retry the leave confirmation."
+            : result.error === "confidential_account_close_not_sponsored"
+              ? describeContributorSponsoredError(result.error, response.status)
+              : "The close transaction is not yet reconciled. Keep its transaction reference and retry the leave confirmation."
         );
       }
       if (wallet.disconnect) {
@@ -676,14 +722,14 @@ export function ContributorCompensation({
       setMessage({
         state: "success",
         text: accountClosed
-          ? "You have left the workspace and closed your confidential account through your wallet. Eligible rent was returned to your wallet."
+          ? "You have left the workspace and closed your confidential account. Your wallet authorized the closure, and any eligible rent was returned to it."
           : "You have left the workspace. Your confidential account remains under your control and was not closed by Paylore."
       });
       router.replace(`/workspace/${workspaceId}/contributors/left`);
     } catch (error) {
       setMessage({
         state: "error",
-        text: describeClientError(
+        text: describeSponsoredFlowError(
           error,
           "Workspace departure",
           "The workspace departure could not be completed."

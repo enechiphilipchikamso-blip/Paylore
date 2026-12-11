@@ -17,14 +17,18 @@ import {
 } from "./schema";
 
 type Write = { method: string; value?: unknown };
-type QueryObservations = { limits: number[]; locks: string[] };
+type QueryObservations = { limits: number[]; locks: string[]; wheres: SQL[] };
 type DeletePredicate = { table: unknown; condition: SQL };
 
 function query(result: unknown, observations: QueryObservations) {
   const builder: Record<string, any> = {};
-  for (const method of ["from", "innerJoin", "where", "orderBy"]) {
+  for (const method of ["from", "innerJoin", "orderBy"]) {
     builder[method] = vi.fn(() => builder);
   }
+  builder.where = vi.fn((condition: SQL) => {
+    observations.wheres.push(condition);
+    return builder;
+  });
   builder.limit = vi.fn((value: number) => {
     observations.limits.push(value);
     return builder;
@@ -82,11 +86,9 @@ function eligiblePurgeSelectResults() {
     [],
     [],
     [{ name: "Workspace Alpha" }],
-    [
-      { userId: "admin-a", role: "organization_admin" },
-      { userId: "contributor-a", role: "contributor" },
-      { userId: "finance-a", role: "finance_auditor" }
-    ]
+    // The retained deletion notice is retention administration, so the recipient
+    // query asks only for Organization Administrators.
+    [{ userId: "admin-a" }]
   ] as unknown[][];
 }
 
@@ -118,7 +120,7 @@ function createPurgeDb(
   options: { serializeTransactions?: boolean } = {}
 ) {
   const writes: Write[] = [];
-  const observations: QueryObservations = { limits: [], locks: [] };
+  const observations: QueryObservations = { limits: [], locks: [], wheres: [] };
   const deletedTables: unknown[] = [];
   const deletePredicates: DeletePredicate[] = [];
   let transactionTail: Promise<unknown> = Promise.resolve();
@@ -158,7 +160,7 @@ function successfulPurgeResult() {
 
 describe("workspace deletion purge contract", () => {
   it("bounds each contributor-association cleanup query to the declared maximum batch", async () => {
-    const observations: QueryObservations = { limits: [], locks: [] };
+    const observations: QueryObservations = { limits: [], locks: [], wheres: [] };
     const db = {
       select: vi.fn(() => query([], observations))
     } as unknown as Database;
@@ -171,7 +173,7 @@ describe("workspace deletion purge contract", () => {
   });
 
   it("bounds the default contributor-association cleanup query to one page", async () => {
-    const observations: QueryObservations = { limits: [], locks: [] };
+    const observations: QueryObservations = { limits: [], locks: [], wheres: [] };
     const db = {
       select: vi.fn(() => query([], observations))
     } as unknown as Database;
@@ -271,12 +273,10 @@ describe("workspace deletion purge contract", () => {
         Boolean(value) && typeof value === "object" && "eventKey" in value
       )
     )?.value as Array<Record<string, unknown>> | undefined;
-    expect(retainedNotificationBatch).toHaveLength(3);
-    expect(retainedNotificationBatch?.map((notice) => notice.recipientKey)).toEqual([
-      "admin-a",
-      "contributor-a",
-      "finance-a"
-    ]);
+    expect(retainedNotificationBatch).toHaveLength(1);
+    expect(retainedNotificationBatch?.map((notice) => notice.recipientKey)).toEqual(["admin-a"]);
+    const recipientQuery = dialect.sqlToQuery(observations.wheres.at(-1)!);
+    expect(recipientQuery.params).toEqual(["workspace-a", "organization_admin"]);
     expect(retainedNotificationBatch?.every((notice) =>
       notice.workspaceId === "workspace-a" &&
       notice.workspaceName === "Workspace Alpha" &&
@@ -288,7 +288,8 @@ describe("workspace deletion purge contract", () => {
       !("amountBaseUnits" in notice) &&
       !("walletAddress" in notice)
     )).toBe(true);
-    expect(retainedNotificationBatch?.some((notice) => notice.recipientKey === "finance-a")).toBe(true);
+    expect(retainedNotificationBatch?.some((notice) => notice.recipientKey === "finance-a")).toBe(false);
+    expect(retainedNotificationBatch?.some((notice) => notice.recipientKey === "contributor-a")).toBe(false);
   });
 
   it("returns the prior deleted result on repeat without overwriting the retained audit outcome", async () => {

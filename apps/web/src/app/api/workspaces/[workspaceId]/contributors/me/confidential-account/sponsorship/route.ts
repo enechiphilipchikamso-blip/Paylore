@@ -8,7 +8,6 @@ import {
   getWorkspaceDeletionState,
   getWorkspaceForUser,
   getWorkspaceGasTankOperationByIdempotencyKey,
-  getWorkspaceSubscription,
   listPreparedGasTankConfidentialSetupOperations,
   updateGasTankOperationAttempt
 } from "@paylore/database";
@@ -30,6 +29,23 @@ import {
   submitSponsoredConfidentialSetupTransaction
 } from "../../../../../../../../server/confidential-account-sponsorship";
 import { logServerFailure } from "../../../../../../../../server/server-error-log";
+import { readWorkspaceEntitlement } from "../../../../../../../../server/workspace-entitlement";
+import {
+  CONTRIBUTOR_NEUTRAL_SPONSORSHIP_UNAVAILABLE,
+  evaluateWorkspaceOperation,
+  type QualifyingAllocationState,
+  type WorkspaceEntitlement
+} from "../../../../../../../../server/workspace-operation-policy";
+import { assessContributorQualifyingAllocations } from "../../../../../../../../server/qualifying-allocation";
+import {
+  ArchiveSponsorBudgetError,
+  archiveReservationKey,
+  bindArchiveSponsorSignature,
+  readArchiveBudgetRemaining,
+  reserveArchiveSponsorSpend,
+  type ArchiveSponsorReservation
+} from "../../../../../../../../server/archive-sponsor-budget";
+import { notifyArchiveObligationNeedsRenewal } from "../../../../../../../../server/archive-obligation-notice";
 
 const requestSchema = z.object({
   transactionBase64: z.string().min(1).max(4_096)
@@ -63,24 +79,58 @@ async function contributorContext(workspaceId: string) {
   return { db, session: session.session, contributor };
 }
 
+/**
+ * Contributors never learn why sponsorship is unavailable: subscription state,
+ * Archive state, the paid-through date and Gas Tank balance or funding are
+ * administration information. Every contributor-side refusal therefore carries
+ * the same neutral code, and the workspace administrator is told separately.
+ */
+function sponsorshipUnavailable(): NextResponse {
+  return NextResponse.json({ error: CONTRIBUTOR_NEUTRAL_SPONSORSHIP_UNAVAILABLE }, { status: 409 });
+}
+
 async function currentPolicy(workspaceId: string, context: {
   db: ReturnType<typeof getDatabase>;
   contributor: { id: string };
   session: { walletAddress: string };
 }, allowReadyAccount = false) {
-  const [deletion, subscription, account] = await Promise.all([
+  const [deletion, state, account] = await Promise.all([
     getWorkspaceDeletionState(context.db, workspaceId),
-    getWorkspaceSubscription(context.db, workspaceId),
+    readWorkspaceEntitlement(context.db, workspaceId),
     getContributorConfidentialAccount(context.db, workspaceId, context.contributor.id)
   ]);
   if (deletion?.deletionScheduledAt && !deletion.deletionCanceledAt) {
     return { response: NextResponse.json({ error: "workspace_deletion_pending" }, { status: 409 }) };
   }
-  if (subscription?.status !== "active" && subscription?.status !== "cancel_scheduled") {
-    return { response: NextResponse.json({ error: "workspace_read_only" }, { status: 409 }) };
-  }
   if (account?.status === "ready" && !allowReadyAccount) {
     return { response: NextResponse.json({ error: "confidential_account_already_ready" }, { status: 409 }) };
+  }
+  // Setup is one of the four sponsored families, so an expired workspace does not
+  // refuse it outright. Active sponsors it; Read-Only Archive sponsors it only
+  // for the named beneficiary of a qualifying pre-expiry allocation, from the
+  // frozen Archive budget. Anything else fails closed.
+  let qualifying: QualifyingAllocationState | undefined;
+  if (state.entitlement === "archive") {
+    qualifying = state.paidThroughBoundary
+      ? (await assessContributorQualifyingAllocations(context.db, {
+          workspaceId,
+          contributorId: context.contributor.id,
+          contributorWalletAddress: context.session.walletAddress,
+          paidThroughBoundary: state.paidThroughBoundary
+        })).state
+      : "not_qualifying";
+  }
+  const decision = evaluateWorkspaceOperation({
+    role: "contributor",
+    entitlement: state.entitlement,
+    request: {
+      kind: "sponsored",
+      operation: "confidential_account_setup",
+      qualifyingAllocation: qualifying
+    }
+  });
+  if (!decision.allowed) {
+    return { response: sponsorshipUnavailable() };
   }
   const config = loadPayloreConfig();
   if (!config.PAYLORE_WRAPPED_USDC_MINT) {
@@ -88,7 +138,7 @@ async function currentPolicy(workspaceId: string, context: {
   }
   const gasTank = await getWorkspaceGasTankSnapshot(context.db, workspaceId);
   if (!gasTank) {
-    return { response: NextResponse.json({ error: "gas_tank_not_initialized" }, { status: 409 }) };
+    return { response: sponsorshipUnavailable() };
   }
   const [tokenAccountAddress] = await findAssociatedTokenPda({
     mint: address(config.PAYLORE_WRAPPED_USDC_MINT),
@@ -100,7 +150,8 @@ async function currentPolicy(workspaceId: string, context: {
     gasTank,
     tokenAccountAddress,
     feePayerAddress: gasTank.address,
-    accountReady: account?.status === "ready"
+    accountReady: account?.status === "ready",
+    entitlement: state.entitlement as WorkspaceEntitlement
   };
 }
 
@@ -212,6 +263,16 @@ async function reconcilePreparedConfidentialSetupOperations(
   }
 }
 
+/** Whether the frozen Archive budget can still cover `lamports` of fee and rent. Unknown means no. */
+async function archiveBudgetCanCover(
+  db: ReturnType<typeof getDatabase>,
+  workspaceId: string,
+  lamports: bigint
+): Promise<boolean> {
+  const remaining = await readArchiveBudgetRemaining(db, workspaceId);
+  return remaining !== null && remaining >= lamports;
+}
+
 export async function GET(
   _request: Request,
   { params }: { params: Promise<{ workspaceId: string }> }
@@ -226,7 +287,14 @@ export async function GET(
     const policy = await currentPolicy(workspaceId, context);
     if ("response" in policy) return policy.response!;
     if (BigInt(policy.gasTank.balanceLamports) < MAX_CONFIDENTIAL_ACCOUNT_SETUP_RENT_LAMPORTS) {
-      return NextResponse.json({ error: "gas_tank_insufficient_balance" }, { status: 409 });
+      return sponsorshipUnavailable();
+    }
+    if (policy.entitlement === "archive") {
+      const available = await archiveBudgetCanCover(context.db, workspaceId, MAX_CONFIDENTIAL_ACCOUNT_SETUP_RENT_LAMPORTS);
+      if (!available) {
+        await notifyArchiveObligationNeedsRenewal(context.db, { workspaceId });
+        return sponsorshipUnavailable();
+      }
     }
     return NextResponse.json({
       feePayerAddress: policy.feePayerAddress,
@@ -431,13 +499,27 @@ export async function POST(
       }
     });
     if (started.status !== "started" || !started.operation) {
-      return NextResponse.json({
-        error: started.status === "gas_tank_insufficient_balance"
-          ? "gas_tank_insufficient_balance"
-          : "confidential_setup_sponsorship_conflict"
-      }, { status: 409 });
+      // A low Gas Tank is administration information, so the contributor gets the
+      // same neutral answer as any other sponsorship refusal.
+      return started.status === "gas_tank_insufficient_balance"
+        ? sponsorshipUnavailable()
+        : NextResponse.json({ error: "confidential_setup_sponsorship_conflict" }, { status: 409 });
     }
     operation = { id: started.operation.id, updatedAt: started.operation.updatedAt };
+    // Read-Only Archive spends only from the frozen sponsor budget. The fee and
+    // any account rent are reserved against it before the Gas Tank signs, and the
+    // Gas Tank signature is bound to that reservation before anything is sent.
+    let archiveReservation: ArchiveSponsorReservation | null = null;
+    if (policy.entitlement === "archive") {
+      archiveReservation = await reserveArchiveSponsorSpend(context.db, {
+        workspaceId,
+        operationType: "confidential_account_setup",
+        idempotencyKey: archiveReservationKey(idempotencyKey, inspected.messageBytes),
+        feeLamports,
+        rentLamports: inspected.reservedRentLamports,
+        recentBlockhash: inspected.recentBlockhash
+      });
+    }
     const submitted = await withWorkspaceGasTankKey(
       context.db,
       workspaceId,
@@ -445,7 +527,12 @@ export async function POST(
         transaction: inspected.transaction,
         gasTankAddress: policy.gasTank.address,
         gasTankPrivateKey: privateKey,
-        feeLamports
+        feeLamports,
+        onSigned: async (signature) => {
+          if (archiveReservation) {
+            await bindArchiveSponsorSignature(context.db, archiveReservation, signature);
+          }
+        }
       })
     );
     const persisted = await updateGasTankOperationAttempt(context.db, {
@@ -479,13 +566,28 @@ export async function POST(
           workspaceId: (await params).workspaceId,
           operationId: operation.id,
           status: "failed",
-          failureCode: error instanceof GasTankSponsorshipPolicyError ? error.code : "confidential_setup_sponsorship_failed",
+          failureCode: error instanceof GasTankSponsorshipPolicyError || error instanceof ArchiveSponsorBudgetError
+            ? error.code
+            : "confidential_setup_sponsorship_failed",
           expectedUpdatedAt: operation.updatedAt
         }
       ).catch(() => undefined);
     }
     if (error instanceof RequestSecurityError) {
       return NextResponse.json({ error: "request_not_allowed" }, { status: 403 });
+    }
+    if (error instanceof ArchiveSponsorBudgetError) {
+      // A qualifying obligation the frozen budget cannot sponsor stays unresolved.
+      // The contributor gets the neutral answer; the administrator is told that
+      // renewal is needed. Nothing falls back to another fee payer.
+      if (error.code === "archive_budget_exhausted" || error.code === "archive_budget_unavailable") {
+        await notifyArchiveObligationNeedsRenewal(getDatabase(), { workspaceId: (await params).workspaceId });
+      }
+      logServerFailure("confidential_setup_archive_budget_refused", error);
+      return sponsorshipUnavailable();
+    }
+    if (error instanceof GasTankSponsorshipPolicyError && error.code === "gas_tank_insufficient_balance") {
+      return sponsorshipUnavailable();
     }
     if (error instanceof GasTankSponsorshipPolicyError) {
       const status = error.code === "gas_tank_insufficient_balance" ? 409

@@ -3,7 +3,6 @@ import { randomBytes } from "node:crypto";
 import {
   createContributorInvitation,
   getWorkspaceForUser,
-  getWorkspaceSubscription,
   listWorkspaceInvitations
 } from "@paylore/database";
 import { clearSessionCookie, getSessionState } from "../../../../../../server/session";
@@ -15,6 +14,7 @@ import {
 import { getDatabase } from "../../../../../../server/db";
 import { z } from "zod";
 import { logServerFailure } from "../../../../../../server/server-error-log";
+import { denyPaidOnlyOperation } from "../../../../../../server/workspace-entitlement";
 
 const invitationSchema = z.object({
   contributorId: z.string().uuid()
@@ -62,10 +62,8 @@ export async function POST(request: Request, { params }: RouteContext): Promise<
     if (access.membership.role !== "organization_admin") {
       return NextResponse.json({ error: "workspace_access_denied" }, { status: 403 });
     }
-    const subscription = await getWorkspaceSubscription(access.db, workspaceId);
-    if (subscription?.status !== "active" && subscription?.status !== "cancel_scheduled") {
-      return NextResponse.json({ error: "workspace_read_only" }, { status: 409 });
-    }
+    const archiveDenial = await denyPaidOnlyOperation(access.db, workspaceId, "contributor_invite");
+    if (archiveDenial) return archiveDenial;
     const parsed = invitationSchema.safeParse(await request.json());
     if (!parsed.success) {
       return NextResponse.json({ error: "invalid_invitation" }, { status: 400 });

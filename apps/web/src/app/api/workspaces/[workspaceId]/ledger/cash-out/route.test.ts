@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   getWorkspaceForUser: vi.fn(),
   findWorkspaceContributorByWallet: vi.fn(),
   getContributorConfidentialAccount: vi.fn(),
+  getWorkspaceGasTank: vi.fn(),
   recordVerifiedPublicCashOutLedger: vi.fn(),
   recordWorkspaceNonFinancialOutcome: vi.fn(),
   verifyFinalizedCashOutTransaction: vi.fn(),
@@ -20,6 +21,7 @@ vi.mock("@paylore/database", () => ({
   getWorkspaceForUser: mocks.getWorkspaceForUser,
   findWorkspaceContributorByWallet: mocks.findWorkspaceContributorByWallet,
   getContributorConfidentialAccount: mocks.getContributorConfidentialAccount,
+  getWorkspaceGasTank: mocks.getWorkspaceGasTank,
   recordVerifiedPublicCashOutLedger: mocks.recordVerifiedPublicCashOutLedger,
   recordWorkspaceNonFinancialOutcome: mocks.recordWorkspaceNonFinancialOutcome
 }));
@@ -74,8 +76,10 @@ describe("public cash-out ledger reconciliation route", () => {
     mocks.verifyFinalizedCashOutTransaction.mockResolvedValue({
       amountBaseUnits: "1000000", mint: "wrapped-usdc-mint",
       sourceTokenAccount: "contributor-token-account",
-      destinationTokenAccount: "contributor-token-account"
+      destinationTokenAccount: "contributor-token-account",
+      feePayerAddress: "workspace-gas-tank"
     });
+    mocks.getWorkspaceGasTank.mockResolvedValue({ address: "workspace-gas-tank" });
     mocks.recordVerifiedPublicCashOutLedger.mockResolvedValue({ status: "finalized" });
     mocks.recordWorkspaceNonFinancialOutcome.mockResolvedValue({ status: "recorded" });
   });
@@ -97,14 +101,47 @@ describe("public cash-out ledger reconciliation route", () => {
       workspaceId: "workspace-a", contributorId: "contributor-a",
       contributorWalletAddress: "contributor-wallet", kind: "confidential_withdrawal",
       signature, amountBaseUnits: "1000000", mint: "wrapped-usdc-mint",
-      sourceTokenAccount: "contributor-token-account", destinationTokenAccount: "contributor-token-account"
+      sourceTokenAccount: "contributor-token-account", destinationTokenAccount: "contributor-token-account",
+      feePayerAddress: "workspace-gas-tank", feePayerKind: "workspace_gas_tank"
     });
+  });
+
+  it.each([
+    ["the contributor's own wallet", "contributor-wallet", "contributor_wallet"],
+    ["the workspace Gas Tank", "workspace-gas-tank", "workspace_gas_tank"],
+    ["some other account", "someone-else", "other"]
+  ] as const)("records %s as the fee payer exactly as the finalized transaction shows it", async (_label, payer, kind) => {
+    mocks.verifyFinalizedCashOutTransaction.mockResolvedValue({
+      amountBaseUnits: "1000000", mint: "wrapped-usdc-mint",
+      sourceTokenAccount: "contributor-token-account",
+      destinationTokenAccount: "contributor-token-account",
+      feePayerAddress: payer
+    });
+    const response = await POST(request({
+      kind: "confidential_withdrawal", signature, amountBaseUnits: "1000000"
+    }), context);
+    expect(response.status).toBe(200);
+    expect(mocks.recordVerifiedPublicCashOutLedger).toHaveBeenCalledWith({}, expect.objectContaining({
+      feePayerAddress: payer, feePayerKind: kind
+    }));
+  });
+
+  it("never labels a payer as the Gas Tank when the workspace has none", async () => {
+    mocks.getWorkspaceGasTank.mockResolvedValue(null);
+    const response = await POST(request({
+      kind: "confidential_withdrawal", signature, amountBaseUnits: "1000000"
+    }), context);
+    expect(response.status).toBe(200);
+    expect(mocks.recordVerifiedPublicCashOutLedger).toHaveBeenCalledWith({}, expect.objectContaining({
+      feePayerAddress: "workspace-gas-tank", feePayerKind: "other"
+    }));
   });
 
   it("keeps the configured Circle mint scoped to unwrap and returns idempotent replay", async () => {
     mocks.verifyFinalizedCashOutTransaction.mockResolvedValue({
       amountBaseUnits: "2500000", mint: "circle-usdc-mint",
-      sourceTokenAccount: "wrapped-source", destinationTokenAccount: "circle-destination"
+      sourceTokenAccount: "wrapped-source", destinationTokenAccount: "circle-destination",
+      feePayerAddress: "contributor-wallet"
     });
     mocks.recordVerifiedPublicCashOutLedger.mockResolvedValue({ status: "duplicate" });
     const response = await POST(request({

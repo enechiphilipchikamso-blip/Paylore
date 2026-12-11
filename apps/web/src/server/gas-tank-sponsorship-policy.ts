@@ -308,7 +308,7 @@ export function assertSimulationSucceeded(value: unknown): void {
 
 export const MAX_CONFIDENTIAL_ACCOUNT_SETUP_RENT_LAMPORTS = 10_000_000n;
 
-const ASSOCIATED_TOKEN_PROGRAM_ADDRESS = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsJJA8knL";
+const ASSOCIATED_TOKEN_PROGRAM_ADDRESS = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const SYSTEM_PROGRAM_ADDRESS = "11111111111111111111111111111111";
 const INSTRUCTIONS_SYSVAR_ADDRESS = "Sysvar1nstructions1111111111111111111111111";
 const MEMO_PROGRAM_ADDRESS = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
@@ -317,7 +317,7 @@ const SETUP_AUTHORIZATION_MEMO = new TextEncoder().encode(
 );
 const ZK_ELGAMAL_PROOF_PROGRAM_ADDRESS = "ZkE1Gama1Proof11111111111111111111111111111";
 
-type DecodedSetupMessage = {
+export type DecodedSetupMessage = {
   version: number | string;
   staticAccounts: readonly string[];
   header: {
@@ -333,7 +333,7 @@ type DecodedSetupMessage = {
   addressTableLookups?: readonly unknown[];
 };
 
-function compiledAccountRole(message: DecodedSetupMessage, index: number) {
+export function compiledAccountRole(message: DecodedSetupMessage, index: number) {
   const { header, staticAccounts } = message;
   const signer = index < header.numSignerAccounts;
   const writable = signer
@@ -395,7 +395,9 @@ export function assertAllowedConfidentialAccountSetupMessage(input: {
   const addressDecoder = getAddressDecoder();
 
   for (const instruction of message.instructions) {
-    const accountIndices = instruction.accountIndices;
+    // The compiled-message decoder omits `accountIndices` for an instruction that
+    // references no accounts (the inline proof-verification instruction is one).
+    const accountIndices = instruction.accountIndices ?? [];
     const instructionData = instruction.data;
     if (!Number.isInteger(instruction.programAddressIndex) ||
         instruction.programAddressIndex < 0 ||

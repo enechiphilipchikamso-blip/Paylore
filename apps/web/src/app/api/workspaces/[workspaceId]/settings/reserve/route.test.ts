@@ -73,7 +73,7 @@ describe("workspace reserve key custody and on-chain setup route", () => {
       session: { userId: "user-a", walletAddress: "wallet-a" }
     });
     mocks.getWorkspaceForUser.mockResolvedValue({ role: "organization_admin" });
-    mocks.getWorkspaceSubscription.mockResolvedValue({ status: "active" });
+    mocks.getWorkspaceSubscription.mockResolvedValue({ status: "active", periodEnd: new Date("2999-01-01T00:00:00.000Z") });
     mocks.getWorkspaceReserve.mockResolvedValue({
       address: "reserve-address",
       createdAt: new Date("2026-01-01T00:00:00.000Z"),

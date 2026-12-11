@@ -48,6 +48,16 @@ function littleEndian(value: bigint, length: number): number[] {
   return Array.from({ length }, (_, index) => Number((value >> BigInt(index * 8)) & 255n));
 }
 
+/** Token-2022 Withdraw data as the SDK builds it: discriminators, amount, decimals, decryptable balance, two proof offsets. */
+function withdrawData(amount: bigint, offsets: [number, number] = [0, 0]): string {
+  return encodeBase58(Uint8Array.from([
+    27, 6, ...littleEndian(amount, 8), 6, ...new Array<number>(36).fill(0), ...offsets
+  ]));
+}
+
+/** `[token, mint, equality context, range context, owner]` over the default account keys. */
+const CONTEXT_STATE_WITHDRAW_ACCOUNTS = [1, 2, 4, 5, 0];
+
 function tokenBalance(
   accountIndex: number,
   mint: string,
@@ -64,14 +74,14 @@ function tokenBalance(
 function tx(instructions: unknown[], meta: Record<string, unknown>, accountKeys: string[] = [
   WALLET, TOKEN_ACCOUNT, WRAPPED_MINT, "Sysvar1nstructions1111111111111111111111111",
   "EqualityProofContext111111111111111111111", "RangeProofContext11111111111111111111111"
-]) {
+], numRequiredSignatures = 1) {
   return {
     slot: 77,
     meta,
     transaction: {
       signatures: [SIGNATURE],
       message: {
-        header: { numRequiredSignatures: 1 },
+        header: { numRequiredSignatures },
         accountKeys,
         instructions
       }
@@ -87,8 +97,8 @@ describe("server-side public cash-out ledger verification", () => {
   it("accepts only a finalized exact confidential withdrawal and public token credit", async () => {
     mocks.readSolanaRpc.mockResolvedValue(tx([{
       programId: TOKEN_2022,
-      accounts: [1, 2, 3, 4, 5, 0],
-      data: encodeBase58(Uint8Array.from([27, 6, ...littleEndian(AMOUNT, 8), 6]))
+      accounts: CONTEXT_STATE_WITHDRAW_ACCOUNTS,
+      data: withdrawData(AMOUNT)
     }], {
       err: null,
       preTokenBalances: [tokenBalance(1, WRAPPED_MINT, "500000")],
@@ -104,7 +114,8 @@ describe("server-side public cash-out ledger verification", () => {
       amountBaseUnits: AMOUNT.toString(),
       mint: WRAPPED_MINT,
       sourceTokenAccount: TOKEN_ACCOUNT,
-      destinationTokenAccount: TOKEN_ACCOUNT
+      destinationTokenAccount: TOKEN_ACCOUNT,
+      feePayerAddress: WALLET
     });
     expect(mocks.readSolanaRpc).toHaveBeenCalledWith("getTransaction", [
       SIGNATURE,
@@ -115,8 +126,8 @@ describe("server-side public cash-out ledger verification", () => {
   it("rejects a withdrawal amount mismatch even when the token balance changed", async () => {
     mocks.readSolanaRpc.mockResolvedValue(tx([{
       programId: TOKEN_2022,
-      accounts: [1, 2, 3, 4, 5, 0],
-      data: encodeBase58(Uint8Array.from([27, 6, ...littleEndian(AMOUNT - 1n, 8), 6]))
+      accounts: CONTEXT_STATE_WITHDRAW_ACCOUNTS,
+      data: withdrawData(AMOUNT - 1n)
     }], {
       err: null,
       preTokenBalances: [tokenBalance(1, WRAPPED_MINT, "500000")],
@@ -130,12 +141,88 @@ describe("server-side public cash-out ledger verification", () => {
     })).rejects.toMatchObject({ code: "cash_out_withdraw_instruction_not_verified" });
   });
 
+  const WITHDRAW_INPUT = {
+    kind: "confidential_withdrawal" as const, signature: SIGNATURE,
+    amountBaseUnits: AMOUNT.toString(), walletAddress: WALLET,
+    tokenAccountAddress: TOKEN_ACCOUNT, wrappedMint: WRAPPED_MINT,
+    circleMint: null, tokenWrapProgramId: WRAP_PROGRAM
+  };
+  const WITHDRAW_META = {
+    err: null,
+    preTokenBalances: [tokenBalance(1, WRAPPED_MINT, "500000")],
+    postTokenBalances: [tokenBalance(1, WRAPPED_MINT, "1750000")]
+  };
+
+  it("finds the owner after the proof accounts the instruction actually consumes", async () => {
+    // Both proofs read from the instructions sysvar: one shared account, so the owner is fourth.
+    mocks.readSolanaRpc.mockResolvedValue(tx([{
+      programId: TOKEN_2022, accounts: [1, 2, 3, 0], data: withdrawData(AMOUNT, [254, 255])
+    }], WITHDRAW_META));
+    await expect(verifyFinalizedCashOutTransaction(WITHDRAW_INPUT)).resolves.toMatchObject({
+      amountBaseUnits: AMOUNT.toString()
+    });
+
+    // The equality proof from a context state account and the range proof from the sysvar.
+    mocks.readSolanaRpc.mockResolvedValue(tx([{
+      programId: TOKEN_2022, accounts: [1, 2, 4, 3, 0], data: withdrawData(AMOUNT, [0, 255])
+    }], WITHDRAW_META));
+    await expect(verifyFinalizedCashOutTransaction(WITHDRAW_INPUT)).resolves.toMatchObject({
+      amountBaseUnits: AMOUNT.toString()
+    });
+  });
+
+  it.each([
+    ["the owner is not in the position its proof offsets imply", [1, 2, 4, 0, 5], [0, 0]],
+    ["an account other than the owner holds the authority position", [1, 2, 4, 5, 3], [0, 0]],
+    ["the old six-account layout is presented with two context state proofs", [1, 2, 3, 4, 5, 0], [0, 0]],
+    ["the instruction ends before the authority position", [1, 2, 4, 5], [0, 0]]
+  ] as const)("rejects a withdrawal when %s", async (_label, accounts, offsets) => {
+    mocks.readSolanaRpc.mockResolvedValue(tx([{
+      programId: TOKEN_2022, accounts: [...accounts], data: withdrawData(AMOUNT, [...offsets])
+    }], WITHDRAW_META));
+    await expect(verifyFinalizedCashOutTransaction(WITHDRAW_INPUT)).rejects.toMatchObject({
+      code: "cash_out_withdraw_instruction_not_verified"
+    });
+  });
+
+  it("rejects withdraw data that is not the exact instruction layout", async () => {
+    const short = encodeBase58(Uint8Array.from([27, 6, ...littleEndian(AMOUNT, 8), 6]));
+    mocks.readSolanaRpc.mockResolvedValue(tx([{
+      programId: TOKEN_2022, accounts: CONTEXT_STATE_WITHDRAW_ACCOUNTS, data: short
+    }], WITHDRAW_META));
+    await expect(verifyFinalizedCashOutTransaction(WITHDRAW_INPUT)).rejects.toMatchObject({
+      code: "cash_out_withdraw_instruction_not_verified"
+    });
+  });
+
+  it("reports the Gas Tank as the fee payer when the contributor only signed", async () => {
+    const GAS_TANK = "WorkspaceGasTank111111111111111111111111111";
+    mocks.readSolanaRpc.mockResolvedValue(tx([{
+      programId: TOKEN_2022,
+      // Account keys below: 0 Gas Tank, 1 wallet, 2 token, 3 mint, 4 equality, 5 range.
+      accounts: [2, 3, 4, 5, 1],
+      data: withdrawData(AMOUNT)
+    }], {
+      err: null,
+      preTokenBalances: [tokenBalance(2, WRAPPED_MINT, "500000")],
+      postTokenBalances: [tokenBalance(2, WRAPPED_MINT, "1750000")]
+    }, [
+      GAS_TANK, WALLET, TOKEN_ACCOUNT, WRAPPED_MINT,
+      "EqualityProofContext111111111111111111111", "RangeProofContext11111111111111111111111"
+    ], 2)); // the Gas Tank signs as fee payer and the contributor signs as owner
+
+    await expect(verifyFinalizedCashOutTransaction(WITHDRAW_INPUT)).resolves.toMatchObject({
+      amountBaseUnits: AMOUNT.toString(),
+      feePayerAddress: GAS_TANK
+    });
+  });
+
   it("rejects a withdrawal signed by a different wallet", async () => {
     mocks.readSolanaRpc.mockResolvedValue({
       ...tx([{
         programId: TOKEN_2022,
-        accounts: [1, 2, 3, 4, 5, 0],
-        data: encodeBase58(Uint8Array.from([27, 6, ...littleEndian(AMOUNT, 8), 6]))
+        accounts: CONTEXT_STATE_WITHDRAW_ACCOUNTS,
+        data: withdrawData(AMOUNT)
       }], {
         err: null,
         preTokenBalances: [tokenBalance(1, WRAPPED_MINT, "500000")],
@@ -148,8 +235,8 @@ describe("server-side public cash-out ledger verification", () => {
           accountKeys: [WALLET, TOKEN_ACCOUNT, WRAPPED_MINT, "Sysvar1nstructions1111111111111111111111111", "EqualityProofContext111111111111111111111", "RangeProofContext11111111111111111111111"],
           instructions: [{
             programId: TOKEN_2022,
-            accounts: [1, 2, 3, 4, 5, 0],
-            data: encodeBase58(Uint8Array.from([27, 6, ...littleEndian(AMOUNT, 8), 6]))
+            accounts: CONTEXT_STATE_WITHDRAW_ACCOUNTS,
+            data: withdrawData(AMOUNT)
           }]
         }
       }
@@ -165,8 +252,8 @@ describe("server-side public cash-out ledger verification", () => {
   it("rejects a finalized transaction with a mismatched public credit", async () => {
     mocks.readSolanaRpc.mockResolvedValue(tx([{
       programId: TOKEN_2022,
-      accounts: [1, 2, 3, 4, 5, 0],
-      data: encodeBase58(Uint8Array.from([27, 6, ...littleEndian(AMOUNT, 8), 6]))
+      accounts: CONTEXT_STATE_WITHDRAW_ACCOUNTS,
+      data: withdrawData(AMOUNT)
     }], {
       err: null,
       preTokenBalances: [tokenBalance(1, WRAPPED_MINT, "500000")],
@@ -249,7 +336,8 @@ describe("server-side public cash-out ledger verification", () => {
       amountBaseUnits: AMOUNT.toString(),
       mint: CIRCLE_MINT,
       sourceTokenAccount: TOKEN_ACCOUNT,
-      destinationTokenAccount: CIRCLE_ACCOUNT
+      destinationTokenAccount: CIRCLE_ACCOUNT,
+      feePayerAddress: WALLET
     });
   });
 

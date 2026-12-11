@@ -9,7 +9,10 @@ import {
 import { clearSessionCookie, getSessionState } from "../../../../../server/session";
 import { getDatabase } from "../../../../../server/db";
 import { assertSameOrigin, RequestSecurityError } from "../../../../../server/security";
-import { NOTIFICATION_CATEGORIES } from "../../../../../server/notification-policy";
+import {
+  NOTIFICATION_CATEGORIES,
+  presentNotificationForRole
+} from "../../../../../server/notification-policy";
 
 type RouteContext = {
   params: Promise<{ workspaceId: string }>;
@@ -65,8 +68,16 @@ export async function GET(request: Request, { params }: RouteContext) {
     unreadOnly: unreadOnly === "true",
     limit: 100
   });
+  // The list is already limited to what this member's current role may read;
+  // each action link is also resolved for that role so billing, Gas Tank and
+  // other administration destinations are never returned to roles that cannot
+  // open them.
   return NextResponse.json(
-    { notifications },
+    {
+      notifications: notifications.map((notification) =>
+        presentNotificationForRole(notification, workspace.role)
+      )
+    },
     { headers: { "Cache-Control": "no-store" } }
   );
 }

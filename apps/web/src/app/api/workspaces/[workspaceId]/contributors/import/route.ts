@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import {
   getWorkspaceForUser,
-  getWorkspaceSubscription,
   listWorkspaceContributors
 } from "@paylore/database";
 import { clearSessionCookie, getSessionState } from "../../../../../../server/session";
@@ -9,6 +8,7 @@ import { assertSameOrigin, RequestSecurityError } from "../../../../../../server
 import { getDatabase } from "../../../../../../server/db";
 import { previewContributorFile } from "../../../../../../server/contributors-parser";
 import { logServerFailure } from "../../../../../../server/server-error-log";
+import { denyPaidOnlyOperation } from "../../../../../../server/workspace-entitlement";
 
 type RouteContext = {
   params: Promise<{ workspaceId: string }>;
@@ -32,10 +32,8 @@ export async function POST(request: Request, { params }: RouteContext) {
     if (!membership || membership.role !== "organization_admin") {
       return NextResponse.json({ error: "workspace_access_denied" }, { status: 403 });
     }
-    const subscription = await getWorkspaceSubscription(db, workspaceId);
-    if (subscription?.status !== "active" && subscription?.status !== "cancel_scheduled") {
-      return NextResponse.json({ error: "workspace_read_only" }, { status: 409 });
-    }
+    const archiveDenial = await denyPaidOnlyOperation(db, workspaceId, "contributor_import");
+    if (archiveDenial) return archiveDenial;
 
     const form = await request.formData();
     const file = form.get("file");

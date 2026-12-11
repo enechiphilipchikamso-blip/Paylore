@@ -6,6 +6,7 @@ import {
   findWorkspaceContributorByWallet,
   getContributorConfidentialAccount,
   getWorkspaceForUser,
+  getWorkspaceGasTank,
   hasOpenContributorPayrollAllocations
 } from "@paylore/database";
 import { getDatabase } from "../../../../../../../server/db";
@@ -148,10 +149,20 @@ export async function POST(
           { status: 503 }
         );
       }
+      // Eligible CloseAccount is paid for by the workspace Gas Tank and never by the
+      // contributor's own SOL, so only a close that the Gas Tank paid for is accepted.
+      const gasTank = await getWorkspaceGasTank(db, workspaceId);
+      if (!gasTank) {
+        return NextResponse.json(
+          { error: "confidential_account_close_not_sponsored" },
+          { status: 409 }
+        );
+      }
       const closedToken = await verifyConfidentialAccountClose({
         signature: parsed.data.closeTransactionSignature,
         walletAddress: session.session.walletAddress,
-        mintAddress: mint
+        mintAddress: mint,
+        requiredFeePayerAddress: gasTank.address
       });
       if (closedToken !== account.tokenAccountAddress) {
         return NextResponse.json(

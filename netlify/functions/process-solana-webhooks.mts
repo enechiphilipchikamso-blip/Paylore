@@ -306,10 +306,15 @@ async function reconcileEvent(
         await retry("gas_tank_balance_not_reconciled");
         return deadLetter ? "dead_letter" : "retry_pending";
       }
+      // Finalized block time lets the recorder tell a pre-expiry top-up from SOL
+      // that arrived in Read-Only Archive (unsolicited inbound, never a top-up).
+      const rawBlockTime = (transaction as unknown as { blockTime?: unknown }).blockTime;
+      const blockTime = typeof rawBlockTime === "number" && Number.isSafeInteger(rawBlockTime) && rawBlockTime > 0
+        ? new Date(rawBlockTime * 1000) : null;
       const funding = await recordVerifiedGasTankFundingEvent(db, {
         workspaceId: gasTank.workspaceId, destination: gasTank.address,
         source: info.source, signature: event.transactionSignature,
-        amountLamports: amount.toString(), confirmedBalanceLamports: String(balance.value), now
+        amountLamports: amount.toString(), confirmedBalanceLamports: String(balance.value), blockTime, now
       });
       if (funding.status === "not_found") {
         await retry("gas_tank_mapping_changed_during_reconciliation");

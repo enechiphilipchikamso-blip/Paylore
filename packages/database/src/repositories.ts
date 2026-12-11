@@ -702,6 +702,37 @@ export async function findInvitationEntryTarget(
   return invitation;
 }
 
+/**
+ * Who may ever read a workspace notification. Administration matters
+ * (subscription, renewal, expiry/Archive, Gas Tank, frozen budget, retention and
+ * deletion) are `organization_admin`; payroll, recovery and ledger events that
+ * Finance/Auditor may follow read-only are `finance_visible`; a contributor's own
+ * invitation, compensation, claim, cash-out, security and account events are
+ * `contributor_self`. Reads enforce the audience again against the recipient's
+ * current role, so a role change never exposes an older notice.
+ */
+export type WorkspaceNotificationAudience =
+  | "organization_admin"
+  | "finance_visible"
+  | "contributor_self";
+
+/** Administration-only notices go to Organization Administrators and nobody else. */
+async function listOrganizationAdministratorIds(
+  db: Pick<Database, "select">,
+  workspaceId: string
+): Promise<string[]> {
+  const rows = await db
+    .select({ userId: workspaceMemberships.userId })
+    .from(workspaceMemberships)
+    .where(
+      and(
+        eq(workspaceMemberships.workspaceId, workspaceId),
+        eq(workspaceMemberships.role, "organization_admin")
+      )
+    );
+  return rows.map((row) => row.userId);
+}
+
 async function ensureWorkspaceArchivedNotification(
   db: Database,
   input: {
@@ -710,22 +741,21 @@ async function ensureWorkspaceArchivedNotification(
     now: Date;
   }
 ) {
-  const members = await db
-    .select({ userId: workspaceMemberships.userId })
-    .from(workspaceMemberships)
-    .where(eq(workspaceMemberships.workspaceId, input.workspaceId));
-  if (members.length === 0) return;
+  // Expiry and Archive entry are administration matters: administrators only.
+  const administrators = await listOrganizationAdministratorIds(db, input.workspaceId);
+  if (administrators.length === 0) return;
   await db
     .insert(workspaceNotifications)
     .values(
-      members.map((member) => ({
+      administrators.map((userId) => ({
         workspaceId: input.workspaceId,
-        recipientKey: member.userId,
+        recipientKey: userId,
         eventKey: `workspace-archived:${input.workspaceId}:${input.periodEnd.getTime()}`,
         category: "Workspace & Billing",
         title: "Workspace is now in Read-Only Archive",
         body: "This workspace subscription has expired. Existing qualifying claims and obligations remain available for settlement. New paid-only changes are unavailable until the workspace is renewed.",
         destination: `/workspace/${input.workspaceId}/billing`,
+        audience: "organization_admin" as const,
         createdAt: input.now
       }))
     )
@@ -982,24 +1012,23 @@ async function ensureSubscriptionPaymentNotification(
     title: string;
   }
 ) {
-  const members = await tx
-    .select({ userId: workspaceMemberships.userId })
-    .from(workspaceMemberships)
-    .where(eq(workspaceMemberships.workspaceId, input.workspaceId));
-  if (members.length === 0) return;
+  // Payment verification and paid-through dates are administration matters.
+  const administrators = await listOrganizationAdministratorIds(tx, input.workspaceId);
+  if (administrators.length === 0) return;
   const periodEndLabel = input.periodEnd
     ? input.periodEnd.toISOString().slice(0, 10)
     : "not yet available";
   await tx
     .insert(workspaceNotifications)
-    .values(members.map((member) => ({
+    .values(administrators.map((userId) => ({
       workspaceId: input.workspaceId,
-      recipientKey: member.userId,
+      recipientKey: userId,
       eventKey: `subscription-payment-confirmed:${input.signature}`,
       category: "Workspace & Billing",
       title: input.title,
       body: `Paylore verified the $49 monthly USDC subscription payment. The current paid period ends on ${periodEndLabel}. Renewal is manual; Paylore will not charge automatically.`,
       destination: `/workspace/${input.workspaceId}/billing`,
+      audience: "organization_admin" as const,
       createdAt: input.now
     })))
     .onConflictDoNothing({
@@ -1308,6 +1337,35 @@ export async function listSubscriptionPayments(
     );
 }
 
+/**
+ * Read-time guard for workspace notifications, applied to every list, unread and
+ * mark-read path so a notice is only ever readable by a recipient whose CURRENT
+ * role in that workspace is allowed by the notice's audience. A contributor who
+ * was an administrator, or a finance member who was one, never sees the
+ * administration notices addressed to them in the past. `contributor_self` is the
+ * addressee's own notice and needs no role, so a contributor who has left still
+ * reads the notice that says so.
+ */
+function notificationVisibleToCurrentRole() {
+  const membershipWithRole = (roles: readonly string[]) => sql`exists (
+    select 1 from ${workspaceMemberships}
+    where ${workspaceMemberships.workspaceId} = ${workspaceNotifications.workspaceId}
+      and ${workspaceMemberships.userId}::text = ${workspaceNotifications.recipientKey}
+      and ${workspaceMemberships.role} in (${sql.join(roles.map((role) => sql`${role}`), sql`, `)})
+  )`;
+  return or(
+    eq(workspaceNotifications.audience, "contributor_self"),
+    and(
+      eq(workspaceNotifications.audience, "organization_admin"),
+      membershipWithRole(["organization_admin"])
+    ),
+    and(
+      eq(workspaceNotifications.audience, "finance_visible"),
+      membershipWithRole(["organization_admin", "finance_auditor"])
+    )
+  );
+}
+
 export async function listUserNotifications(
   db: Database,
   recipientKey: string,
@@ -1331,7 +1389,10 @@ export async function listUserNotifications(
       workspaces,
       eq(workspaces.id, workspaceNotifications.workspaceId)
     )
-    .where(eq(workspaceNotifications.recipientKey, recipientKey))
+    .where(and(
+      eq(workspaceNotifications.recipientKey, recipientKey),
+      notificationVisibleToCurrentRole()
+    ))
     .orderBy(desc(workspaceNotifications.createdAt), desc(workspaceNotifications.id))
     .limit(boundedLimit);
   const retainedRows = await db
@@ -1371,7 +1432,8 @@ export async function markUserNotificationRead(
       and(
         eq(workspaceNotifications.id, input.notificationId),
         eq(workspaceNotifications.recipientKey, input.recipientKey),
-        isNull(workspaceNotifications.readAt)
+        isNull(workspaceNotifications.readAt),
+        notificationVisibleToCurrentRole()
       )
     )
     .returning({ id: workspaceNotifications.id });
@@ -1403,7 +1465,8 @@ export async function markAllUserNotificationsRead(
       .where(
         and(
           eq(workspaceNotifications.recipientKey, input.recipientKey),
-          isNull(workspaceNotifications.readAt)
+          isNull(workspaceNotifications.readAt),
+          notificationVisibleToCurrentRole()
         )
       )
       .returning({ id: workspaceNotifications.id });
@@ -1736,6 +1799,7 @@ export async function requestContributorOffboarding(
           title: "Review your workspace departure",
           body: "Your workspace administrator requested that you review your departure. Resolve any outstanding compensation and pending transactions before choosing Acknowledge & Leave Workspace.",
           destination: `/workspace/${input.workspaceId}/compensation`,
+          audience: "contributor_self" as const,
           createdAt: now
         })
         .onConflictDoNothing({
@@ -2011,6 +2075,7 @@ export async function completeContributorOffboarding(
         title: "You have left the workspace",
         body: disposition.notificationBody,
         destination: "/notifications",
+        audience: "contributor_self" as const,
         createdAt: now
       })
       .onConflictDoNothing({
@@ -2045,6 +2110,7 @@ export async function completeContributorOffboarding(
             title: "Contributor departure completed",
             body: accountOutcome,
             destination: `/workspace/${input.workspaceId}/contributors`,
+            audience: "organization_admin" as const,
             createdAt: now
           }))
         )
@@ -2167,6 +2233,7 @@ export async function cleanupEligibleContributorAssociations(
                 title: "Contributor association cleanup deferred",
                 body: `Cleanup for ${contributor.displayName}'s workspace association was deferred because qualifying compensation obligations remain. Resolve them before removing the association.`,
                 destination: `/workspace/${candidate.workspaceId}/contributors`,
+                audience: "organization_admin" as const,
                 createdAt: now
               }))
             )
@@ -2202,6 +2269,7 @@ export async function cleanupEligibleContributorAssociations(
               title: "Workspace association cleanup delayed",
               body: "Your workspace association remains active while qualifying compensation obligations are unresolved. Your confidential account has not been closed or changed.",
               destination: "/notifications",
+              audience: "contributor_self" as const,
               createdAt: now
             })
             .onConflictDoNothing({
@@ -2259,6 +2327,7 @@ export async function cleanupEligibleContributorAssociations(
             title: "Workspace association removed",
             body: disposition.notificationBody,
             destination: "/",
+            audience: "contributor_self" as const,
             createdAt: now
           })
           .onConflictDoNothing({
@@ -2281,6 +2350,7 @@ export async function cleanupEligibleContributorAssociations(
               title: "Contributor workspace association removed",
               body: `${contributor.displayName}'s workspace application association was removed after the retention period. Their confidential account and on-chain state were not closed or deleted by Paylore.`,
               destination: `/workspace/${candidate.workspaceId}/contributors`,
+              audience: "organization_admin" as const,
               createdAt: now
             }))
           )
@@ -3456,6 +3526,7 @@ export async function createWorkspaceNotificationForFinanceMembers(
         title: input.title,
         body: input.body,
         destination: input.destination ?? null,
+        audience: "finance_visible" as const,
         createdAt: input.now ?? new Date()
       }))
     )
@@ -3471,6 +3542,61 @@ export async function createWorkspaceNotificationForFinanceMembers(
 }
 
 
+/**
+ * Delivers an administrator-only notice. Subscription, renewal, expiry, Archive,
+ * Gas Tank, frozen-budget and retention events are administration matters: they
+ * go to Organization Administrators only, never to Finance/Auditor or
+ * Contributor members. The `audience` column records that scope so reads can
+ * enforce it again against the recipient's current role.
+ */
+export async function createWorkspaceNotificationForAdministrators(
+  db: Database,
+  input: {
+    workspaceId: string;
+    eventKey: string;
+    category: string;
+    title: string;
+    body: string;
+    destination?: string | null;
+    now?: Date;
+  }
+) {
+  const members = await db
+    .select({ userId: workspaceMemberships.userId })
+    .from(workspaceMemberships)
+    .where(
+      and(
+        eq(workspaceMemberships.workspaceId, input.workspaceId),
+        eq(workspaceMemberships.role, "organization_admin")
+      )
+    );
+  if (members.length === 0) return 0;
+  const rows = await db
+    .insert(workspaceNotifications)
+    .values(
+      members.map((member) => ({
+        workspaceId: input.workspaceId,
+        recipientKey: member.userId,
+        eventKey: input.eventKey,
+        category: input.category,
+        title: input.title,
+        body: input.body,
+        destination: input.destination ?? null,
+        audience: "organization_admin",
+        createdAt: input.now ?? new Date()
+      }))
+    )
+    .onConflictDoNothing({
+      target: [
+        workspaceNotifications.workspaceId,
+        workspaceNotifications.eventKey,
+        workspaceNotifications.recipientKey
+      ]
+    })
+    .returning({ id: workspaceNotifications.id });
+  return rows.length;
+}
+
 export async function notifySubscriptionPaymentFailure(
   db: Database,
   input: {
@@ -3485,20 +3611,9 @@ export async function notifySubscriptionPaymentFailure(
   const isMismatch = input.reason === "intent_mismatch";
   const eventKey = `subscription-payment-failure:${input.signature}`;
   return db.transaction(async (tx) => {
-    const financeMembers = await tx
-      .select({ userId: workspaceMemberships.userId })
-      .from(workspaceMemberships)
-      .where(and(
-        eq(workspaceMemberships.workspaceId, input.workspaceId),
-        or(
-          eq(workspaceMemberships.role, "organization_admin"),
-          eq(workspaceMemberships.role, "finance_auditor")
-        )
-      ));
-    const recipientKeys = [...new Set([
-      input.userId,
-      ...financeMembers.map((member) => member.userId)
-    ])];
+    // Payment verification outcomes are administration matters. The submitting
+    // member is told only while they are still an Organization Administrator.
+    const recipientKeys = await listOrganizationAdministratorIds(tx, input.workspaceId);
     if (recipientKeys.length === 0) return 0;
 
     const title = isMismatch
@@ -3517,6 +3632,7 @@ export async function notifySubscriptionPaymentFailure(
         title,
         body,
         destination: `/workspace/${input.workspaceId}/billing`,
+        audience: "organization_admin" as const,
         createdAt: now
       })))
       .onConflictDoNothing({
@@ -3543,7 +3659,8 @@ export async function listWorkspaceNotifications(
 ) {
   const conditions = [
     eq(workspaceNotifications.workspaceId, input.workspaceId),
-    eq(workspaceNotifications.recipientKey, input.recipientKey)
+    eq(workspaceNotifications.recipientKey, input.recipientKey),
+    notificationVisibleToCurrentRole()
   ];
   if (input.unreadOnly) {
     conditions.push(isNull(workspaceNotifications.readAt));
@@ -3576,7 +3693,8 @@ export async function markWorkspaceNotificationRead(
         eq(workspaceNotifications.workspaceId, input.workspaceId),
         eq(workspaceNotifications.id, input.notificationId),
         eq(workspaceNotifications.recipientKey, input.recipientKey),
-        isNull(workspaceNotifications.readAt)
+        isNull(workspaceNotifications.readAt),
+        notificationVisibleToCurrentRole()
       )
     )
     .returning({ id: workspaceNotifications.id });
@@ -3598,7 +3716,8 @@ export async function markAllWorkspaceNotificationsRead(
       and(
         eq(workspaceNotifications.workspaceId, input.workspaceId),
         eq(workspaceNotifications.recipientKey, input.recipientKey),
-        isNull(workspaceNotifications.readAt)
+        isNull(workspaceNotifications.readAt),
+        notificationVisibleToCurrentRole()
       )
     )
     .returning({ id: workspaceNotifications.id });
@@ -3748,22 +3867,21 @@ export async function createWorkspaceRetentionNotice(
       return { created: 0, advanced: false };
     }
 
-    const members = await tx
-      .select({ userId: workspaceMemberships.userId })
-      .from(workspaceMemberships)
-      .where(eq(workspaceMemberships.workspaceId, input.workspaceId));
-    const inserted = members.length
+    // Retention and deletion administration is for administrators only.
+    const administrators = await listOrganizationAdministratorIds(tx, input.workspaceId);
+    const inserted = administrators.length
       ? await tx
           .insert(workspaceNotifications)
           .values(
-            members.map((member) => ({
+            administrators.map((userId) => ({
               workspaceId: input.workspaceId,
-              recipientKey: member.userId,
+              recipientKey: userId,
               eventKey: `workspace-inactivity:${input.lastActivityAt.getTime()}:${input.day}`,
               category: "Data Retention & Deletion",
               title: input.title,
               body: input.body,
               destination: input.destination,
+              audience: "organization_admin" as const,
               createdAt: input.now
             }))
           )
@@ -3815,16 +3933,14 @@ export async function createDueSubscriptionRenewalReminders(
       const dueDays = getDueSubscriptionRenewalReminderDays(subscription.periodEnd, now);
       if (dueDays.length === 0 || daysRemaining === null) continue;
       subscriptionsProcessed += 1;
-      const members = await tx
-        .select({ userId: workspaceMemberships.userId })
-        .from(workspaceMemberships)
-        .where(eq(workspaceMemberships.workspaceId, subscription.workspaceId));
-      if (members.length === 0) continue;
+      // Renewal reminders and paid-through dates are for administrators only.
+      const administrators = await listOrganizationAdministratorIds(tx, subscription.workspaceId);
+      if (administrators.length === 0) continue;
 
       const canceled = subscription.status === "cancel_scheduled";
-      const notices = dueDays.flatMap((days) => members.map((member) => ({
+      const notices = dueDays.flatMap((days) => administrators.map((userId) => ({
         workspaceId: subscription.workspaceId,
-        recipientKey: member.userId,
+        recipientKey: userId,
         eventKey: "subscription-renewal-reminder:" + subscription.periodEnd!.getTime() + ":" + days,
         category: "Workspace & Billing",
         title: "Subscription expires soon",
@@ -3832,6 +3948,7 @@ export async function createDueSubscriptionRenewalReminders(
           ? "Your workspace subscription ends in " + daysRemaining + " day" + (daysRemaining === 1 ? "" : "s") + ". Cancellation is scheduled at the end of the paid period. Renew manually before then to keep normal workspace operations available."
           : "Your workspace subscription ends in " + daysRemaining + " day" + (daysRemaining === 1 ? "" : "s") + ". Renewal is manual. Review billing to renew before the paid period ends and avoid Read-Only Archive.",
         destination: "/workspace/" + subscription.workspaceId + "/billing",
+        audience: "organization_admin" as const,
         createdAt: now
       })));
       const insertedNotifications = await tx
@@ -3922,24 +4039,21 @@ export async function archiveExpiredWorkspaceSubscriptions(
             updatedAt: now
           }
         });
-      const members = await tx
-        .select({ userId: workspaceMemberships.userId })
-        .from(workspaceMemberships)
-        .where(
-          eq(workspaceMemberships.workspaceId, subscription.workspaceId)
-        );
-      if (members.length > 0) {
+      // Expiry and Archive entry are for administrators only.
+      const administrators = await listOrganizationAdministratorIds(tx, subscription.workspaceId);
+      if (administrators.length > 0) {
         await tx
           .insert(workspaceNotifications)
           .values(
-            members.map((member) => ({
+            administrators.map((userId) => ({
               workspaceId: subscription.workspaceId,
-              recipientKey: member.userId,
+              recipientKey: userId,
               eventKey: `workspace-archived:${subscription.workspaceId}:${subscription.periodEnd?.getTime() ?? "unknown"}`,
               category: "Workspace & Billing",
               title: "Workspace is now in Read-Only Archive",
               body: "This workspace subscription has expired. Existing qualifying claims and obligations remain available for settlement. New paid-only changes are unavailable until the workspace is renewed.",
               destination: `/workspace/${subscription.workspaceId}/billing`,
+              audience: "organization_admin" as const,
               createdAt: now
             }))
           )
@@ -3984,22 +4098,21 @@ export async function requestWorkspaceDeletion(
       }).onConflictDoNothing({
         target: [workspaceLedgerEntries.workspaceId, workspaceLedgerEntries.idempotencyKey]
       });
-      const members = await tx
-        .select({ userId: workspaceMemberships.userId })
-        .from(workspaceMemberships)
-        .where(eq(workspaceMemberships.workspaceId, workspaceId));
-      if (members.length === 0) return;
+      // Retention and deletion administration is for administrators only.
+      const administrators = await listOrganizationAdministratorIds(tx, workspaceId);
+      if (administrators.length === 0) return;
       await tx
         .insert(workspaceNotifications)
         .values(
-          members.map((member) => ({
+          administrators.map((userId) => ({
             workspaceId,
-            recipientKey: member.userId,
+            recipientKey: userId,
             eventKey: `workspace-deletion-pending:${scheduled.getTime()}`,
             category: "Data Retention & Deletion",
             title: "Workspace deletion is pending",
             body: "Workspace application-data deletion is scheduled after a 72-hour waiting period. Solana transactions, program accounts, token accounts, and other blockchain state will not be deleted.",
             destination: `/workspace/${workspaceId}/settings/deletion`,
+            audience: "organization_admin" as const,
             createdAt: now
           }))
         )
@@ -4222,22 +4335,20 @@ export async function cancelWorkspaceDeletion(
     }).onConflictDoNothing({
       target: [workspaceLedgerEntries.workspaceId, workspaceLedgerEntries.idempotencyKey]
     });
-    const members = await tx
-      .select({ userId: workspaceMemberships.userId })
-      .from(workspaceMemberships)
-      .where(eq(workspaceMemberships.workspaceId, workspaceId));
-    if (members.length > 0) {
+    const administrators = await listOrganizationAdministratorIds(tx, workspaceId);
+    if (administrators.length > 0) {
       await tx
         .insert(workspaceNotifications)
         .values(
-          members.map((member) => ({
+          administrators.map((userId) => ({
             workspaceId,
-            recipientKey: member.userId,
+            recipientKey: userId,
             eventKey: `workspace-deletion-canceled:${now.getTime()}`,
             category: "Data Retention & Deletion",
             title: "Workspace deletion request canceled",
             body: "The pending application-data deletion request was canceled. No application data was deleted.",
             destination: `/workspace/${workspaceId}/settings/deletion`,
+            audience: "organization_admin" as const,
             createdAt: now
           }))
         )
@@ -4428,21 +4539,9 @@ export async function permanentlyDeleteEligibleWorkspace(
       .from(workspaces)
       .where(eq(workspaces.id, input.workspaceId))
       .limit(1);
-    const closureRecipients = await tx
-      .select({
-        userId: workspaceMemberships.userId,
-        role: workspaceMemberships.role
-      })
-      .from(workspaceMemberships)
-      .where(
-        and(
-          eq(workspaceMemberships.workspaceId, input.workspaceId),
-          or(
-            eq(workspaceMemberships.role, "organization_admin"),
-            eq(workspaceMemberships.role, "contributor")
-          )
-        )
-      );
+    // The retained deletion notice is retention administration: administrators only.
+    const closureRecipients = (await listOrganizationAdministratorIds(tx, input.workspaceId))
+      .map((userId) => ({ userId }));
 
     await tx
       .delete(payrollRecoveries)
@@ -5039,6 +5138,7 @@ export async function recordPayrollClaimSubmission(
             ? "All Claim PDAs for this payroll run are finalized on Solana. Contributor settlement remains a separate step."
             : "A batch of Claim PDAs is finalized on Solana. Additional payroll allocations still require submission.",
           destination: `/workspace/${input.workspaceId}/payroll/${input.runId}`,
+          audience: "finance_visible" as const,
           createdAt: now
         }))
       )
@@ -5395,7 +5495,10 @@ export async function getPayrollClaimCreationEvidence(
       transactionSignature: row.transactionSignature,
       programId: metadata.programId,
       authorityAddress: metadata.authorityAddress,
-      allocationCommitment: metadata.allocationCommitment
+      allocationCommitment: metadata.allocationCommitment,
+      // When the finalized claim commitment was durably recorded. The Archive
+      // qualification check needs it to prove the commitment pre-dates expiry.
+      finalizedAt: row.createdAt
     };
   }
   return null;
@@ -5499,7 +5602,8 @@ export async function recordVerifiedPayrollClaimSettlement(
       eventKey: ledgerKey, category: "Payroll & Claims",
       title: "Confidential payroll claim settled",
       body: `Your confidential payroll allocation was transferred to your confidential account. Finalized transaction: ${input.settlementSignature}`,
-      destination: `/workspace/${input.workspaceId}/compensation`, createdAt: now
+      destination: `/workspace/${input.workspaceId}/compensation`,
+      audience: "contributor_self" as const, createdAt: now
     }]).onConflictDoNothing({
       target: [workspaceNotifications.workspaceId, workspaceNotifications.eventKey, workspaceNotifications.recipientKey]
     });
@@ -5513,7 +5617,8 @@ export async function recordVerifiedPayrollClaimSettlement(
         workspaceId: input.workspaceId, recipientKey: member.userId, eventKey: ledgerKey,
         category: "Payroll & Claims", title: "Confidential payroll settlement finalized",
         body: "A confidential payroll transfer and Claim PDA transition were verified at finality and reconciled to the reserve balance.",
-        destination: `/workspace/${input.workspaceId}/ledger`, createdAt: now
+        destination: `/workspace/${input.workspaceId}/ledger`,
+        audience: "finance_visible" as const, createdAt: now
       }))).onConflictDoNothing({
         target: [workspaceNotifications.workspaceId, workspaceNotifications.eventKey, workspaceNotifications.recipientKey]
       });
@@ -5752,6 +5857,7 @@ export async function recordPayrollRecovery(
         title: "Unclaimed payroll restored to the reserve",
         body: `The unclaimed payroll allocation was restored to the workspace's confidential reserve. Finalized transaction: ${input.signature}`,
         destination: `/workspace/${input.workspaceId}/compensation`,
+        audience: "contributor_self" as const,
         createdAt: now
       })))
       .onConflictDoNothing({
@@ -5782,6 +5888,7 @@ export async function recordPayrollRecovery(
         title: "Confidential payroll recovery finalized",
         body: "The Claim PDA transition and confidential reserve restoration were verified at finality and reconciled to both account balances.",
         destination: `/workspace/${input.workspaceId}/ledger`,
+        audience: "finance_visible" as const,
         createdAt: now
       })))
       .onConflictDoNothing({
@@ -6166,6 +6273,10 @@ export async function recordVerifiedPublicCashOutLedger(
     mint: string;
     sourceTokenAccount: string;
     destinationTokenAccount: string;
+    /** The account that paid the network fee, read from the finalized transaction. */
+    feePayerAddress: string;
+    /** Who that account is to this workspace. A contributor-paid cash-out is never recorded as sponsored. */
+    feePayerKind: "workspace_gas_tank" | "contributor_wallet" | "other";
     now?: Date;
   }
 ) {
@@ -6173,7 +6284,8 @@ export async function recordVerifiedPublicCashOutLedger(
       BigInt(input.amountBaseUnits) >= (1n << 64n) ||
       !/^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(input.signature) ||
       !input.mint || !input.sourceTokenAccount || !input.destinationTokenAccount ||
-      !input.contributorWalletAddress) {
+      !input.contributorWalletAddress || !input.feePayerAddress ||
+      !["workspace_gas_tank", "contributor_wallet", "other"].includes(input.feePayerKind)) {
     throw new Error("The verified public cash-out ledger input is invalid.");
   }
   const now = input.now ?? new Date();
@@ -6201,6 +6313,8 @@ export async function recordVerifiedPublicCashOutLedger(
       contributorWalletAddress: input.contributorWalletAddress,
       sourceTokenAccount: input.sourceTokenAccount,
       destinationTokenAccount: input.destinationTokenAccount,
+      feePayerAddress: input.feePayerAddress,
+      feePayerKind: input.feePayerKind,
       balanceDeltaVerified: true,
       valueTransferred: true,
       sourceOfTruth: "finalized_solana_transaction_and_exact_public_token_balance_delta"
@@ -6252,6 +6366,10 @@ export async function recordVerifiedPublicCashOutLedger(
         existingMetadata?.contributorWalletAddress === input.contributorWalletAddress &&
         existingMetadata?.sourceTokenAccount === input.sourceTokenAccount &&
         existingMetadata?.destinationTokenAccount === input.destinationTokenAccount &&
+        // Entries written before the fee payer was recorded have none to compare.
+        (existingMetadata?.feePayerAddress === undefined ||
+          (existingMetadata.feePayerAddress === input.feePayerAddress &&
+            existingMetadata.feePayerKind === input.feePayerKind)) &&
         existingMetadata?.balanceDeltaVerified === true &&
         existingMetadata?.valueTransferred === true;
       if (!sameEvidence) return { status: "conflict" as const };
@@ -6274,6 +6392,7 @@ export async function recordVerifiedPublicCashOutLedger(
           : "USDC unwrap finalized",
         body: "Your public token withdrawal was verified at finality and the exact token balance change was reconciled.",
         destination: `/workspace/${input.workspaceId}/compensation`,
+        audience: "contributor_self" as const,
         createdAt: now
       }))).onConflictDoNothing({
         target: [
@@ -6304,6 +6423,7 @@ export async function recordVerifiedPublicCashOutLedger(
           : "Contributor USDC unwrap finalized",
         body: "A contributor token withdrawal was verified at finality and reconciled to an exact public token balance change.",
         destination: `/workspace/${input.workspaceId}/ledger`,
+        audience: "finance_visible" as const,
         createdAt: now
       }))).onConflictDoNothing({
         target: [
@@ -6429,6 +6549,7 @@ export async function recordVerifiedPayrollClaimFinalizationEvent(
         title: "Payroll claim finalized",
         body: "The on-chain Claim PDA finalization was verified against your finalized payroll settlement. This state transition did not move additional funds.",
         destination: `/workspace/${input.workspaceId}/compensation`,
+        audience: "contributor_self" as const,
         createdAt: now
       }).onConflictDoNothing({
         target: [
@@ -6456,6 +6577,7 @@ export async function recordVerifiedPayrollClaimFinalizationEvent(
         title: "Payroll claim finalization verified",
         body: "The Claim PDA state transition was verified at finality and linked to its finalized settlement ledger entry.",
         destination: `/workspace/${input.workspaceId}/ledger`,
+        audience: "finance_visible" as const,
         createdAt: now
       }))).onConflictDoNothing({
         target: [
@@ -6608,6 +6730,8 @@ export async function recordVerifiedGasTankFundingEvent(
     signature: string;
     amountLamports: string;
     confirmedBalanceLamports: string;
+    /** Finalized block time of the transfer, when the RPC response carries one. */
+    blockTime?: Date | null;
     now?: Date;
   }
 ) {
@@ -6632,13 +6756,52 @@ export async function recordVerifiedGasTankFundingEvent(
       .for("update")
       .limit(1);
     if (!tanks[0]) return { status: "not_found" as const };
+
+    // A transfer is a manual top-up only while the workspace is Active, or when it
+    // finalized before the paid-through boundary. SOL that arrives in Read-Only
+    // Archive is unsolicited inbound Gas Tank activity: it is reconciled and shown
+    // to the administrator, but it never funds the frozen sponsor budget and never
+    // renews or restores Active. A signature keeps the classification it was first
+    // recorded under, so a retry can never count the same transfer twice.
+    const subscriptionRows = await tx
+      .select({ status: workspaceSubscriptions.status, periodEnd: workspaceSubscriptions.periodEnd })
+      .from(workspaceSubscriptions)
+      .where(eq(workspaceSubscriptions.workspaceId, input.workspaceId))
+      .limit(1);
+    const subscription = subscriptionRows[0] ?? null;
+    const boundary = subscription?.periodEnd ?? null;
+    const activeNow = Boolean(
+      subscription && boundary && boundary > now &&
+      (subscription.status === "active" || subscription.status === "cancel_scheduled")
+    );
+    const finalizedBeforeBoundary = Boolean(input.blockTime && boundary && input.blockTime < boundary);
+    const priorEntries = await tx
+      .select({ entryType: workspaceLedgerEntries.entryType })
+      .from(workspaceLedgerEntries)
+      .where(and(
+        eq(workspaceLedgerEntries.workspaceId, input.workspaceId),
+        eq(workspaceLedgerEntries.transactionSignature, input.signature),
+        or(
+          eq(workspaceLedgerEntries.entryType, "gas_tank_funding"),
+          eq(workspaceLedgerEntries.entryType, "gas_tank_unsolicited_inbound")
+        )
+      ))
+      .limit(1);
+    const classification: "funding" | "unsolicited_inbound" = priorEntries[0]
+      ? (priorEntries[0].entryType === "gas_tank_funding" ? "funding" : "unsolicited_inbound")
+      : (activeNow || finalizedBeforeBoundary ? "funding" : "unsolicited_inbound");
+    const idempotencyKey = (classification === "funding"
+      ? "gas-tank-funding:"
+      : "gas-tank-unsolicited-inbound:") + input.signature;
+    const entryType = classification === "funding" ? "gas_tank_funding" : "gas_tank_unsolicited_inbound";
+
     const entries = await tx
       .insert(workspaceLedgerEntries)
       .values({
         workspaceId: input.workspaceId,
-        idempotencyKey: "gas-tank-funding:" + input.signature,
+        idempotencyKey,
         category: "gas_operations",
-        entryType: "gas_tank_funding",
+        entryType,
         status: "finalized",
         amountBaseUnits: input.amountLamports,
         referenceType: "gas_tank",
@@ -6650,7 +6813,8 @@ export async function recordVerifiedGasTankFundingEvent(
           destination: input.destination,
           amountLamports: input.amountLamports,
           valueTransferred: true,
-          sourceOfTruth: "finalized_solana_rpc"
+          sourceOfTruth: "finalized_solana_rpc",
+          ...(classification === "unsolicited_inbound" ? { classification: "unsolicited_inbound" } : {})
         },
         createdAt: now
       })
@@ -6674,7 +6838,7 @@ export async function recordVerifiedGasTankFundingEvent(
         metadata: workspaceLedgerEntries.metadata
       }).from(workspaceLedgerEntries).where(and(
         eq(workspaceLedgerEntries.workspaceId, input.workspaceId),
-        eq(workspaceLedgerEntries.idempotencyKey, "gas-tank-funding:" + input.signature)
+        eq(workspaceLedgerEntries.idempotencyKey, idempotencyKey)
       )).for("update").limit(1);
       const prior = priorRows[0];
       const priorMetadata = prior?.metadata !== null &&
@@ -6707,37 +6871,79 @@ export async function recordVerifiedGasTankFundingEvent(
         eq(workspaceGasTanks.address, input.destination)
       ));
 
+    // Gas Tank balance and funding outcomes are administration information:
+    // Organization Administrators only, never Finance/Auditor or Contributors.
     const members = await tx
       .select({ userId: workspaceMemberships.userId })
       .from(workspaceMemberships)
       .where(and(
         eq(workspaceMemberships.workspaceId, input.workspaceId),
-        or(
-          eq(workspaceMemberships.role, "organization_admin"),
-          eq(workspaceMemberships.role, "finance_auditor")
-        )
+        eq(workspaceMemberships.role, "organization_admin")
       ));
-    await tx
-      .insert(workspaceNotifications)
-      .values(members.map((member) => ({
-        workspaceId: input.workspaceId,
-        recipientKey: member.userId,
-        eventKey: "gas-tank-funding:" + input.signature,
-        category: "Gas Tank & Network Operations",
-        title: "Gas Tank funded",
-        body: "A finalized manual SOL transfer was reconciled to this workspace Gas Tank.",
-        destination: "/workspace/" + input.workspaceId + "/gas-tank",
-        createdAt: now
-      })))
-      .onConflictDoNothing({
-        target: [
-          workspaceNotifications.workspaceId,
-          workspaceNotifications.eventKey,
-          workspaceNotifications.recipientKey
-        ]
-      });
-    return { status };
+    if (members.length > 0) {
+      await tx
+        .insert(workspaceNotifications)
+        .values(members.map((member) => ({
+          workspaceId: input.workspaceId,
+          recipientKey: member.userId,
+          eventKey: (classification === "funding" ? "gas-tank-funding:" : "gas-tank-unsolicited-inbound:") +
+            input.signature,
+          category: "Gas Tank & Network Operations",
+          title: classification === "funding" ? "Gas Tank funded" : "Unsolicited inbound Gas Tank activity",
+          body: classification === "funding"
+            ? "A finalized manual SOL transfer was reconciled to this workspace Gas Tank."
+            : "SOL arrived at the Gas Tank while the workspace is a Read-Only Archive. It is recorded for reconciliation only: it does not raise the frozen sponsor budget and does not renew or restore Active. Renew the workspace to restore Gas Tank funding.",
+          destination: "/workspace/" + input.workspaceId + "/gas-tank",
+          audience: "organization_admin",
+          createdAt: now
+        })))
+        .onConflictDoNothing({
+          target: [
+            workspaceNotifications.workspaceId,
+            workspaceNotifications.eventKey,
+            workspaceNotifications.recipientKey
+          ]
+        });
+    }
+    return { status, classification };
   });
+}
+
+/**
+ * Unsolicited inbound Gas Tank activity: SOL that finalized at the Gas Tank
+ * address after the paid-through boundary. It is shown to Organization
+ * Administrators for reconciliation. It never raises the frozen sponsor budget
+ * and never renews or restores Active.
+ */
+export async function listGasTankUnsolicitedInbound(
+  db: Database,
+  workspaceId: string,
+  limit = 20
+) {
+  const rows = await db
+    .select({
+      signature: workspaceLedgerEntries.transactionSignature,
+      lamports: workspaceLedgerEntries.amountBaseUnits,
+      metadata: workspaceLedgerEntries.metadata,
+      recordedAt: workspaceLedgerEntries.createdAt
+    })
+    .from(workspaceLedgerEntries)
+    .where(and(
+      eq(workspaceLedgerEntries.workspaceId, workspaceId),
+      eq(workspaceLedgerEntries.category, "gas_operations"),
+      eq(workspaceLedgerEntries.entryType, "gas_tank_unsolicited_inbound"),
+      eq(workspaceLedgerEntries.status, "finalized")
+    ))
+    .orderBy(desc(workspaceLedgerEntries.createdAt))
+    .limit(Math.max(1, Math.min(limit, 100)));
+  return rows.map((row) => ({
+    signature: row.signature,
+    lamports: row.lamports,
+    source: row.metadata !== null && typeof row.metadata === "object" && !Array.isArray(row.metadata) &&
+      typeof (row.metadata as Record<string, unknown>).source === "string"
+      ? (row.metadata as Record<string, string>).source : null,
+    recordedAt: row.recordedAt
+  }));
 }
 
 
@@ -6790,10 +6996,11 @@ export async function listWorkspaceGasTankOperations(
     .limit(limit);
 }
 
-/** Finds only prepared confidential-account sponsorships owned by this contributor. */
-export async function listPreparedGasTankConfidentialSetupOperations(
+/** Finds only prepared sponsorships of one contributor-owned operation type that belong to this wallet. */
+export async function listPreparedGasTankOperationsForOwner(
   db: Database,
   workspaceId: string,
+  operationType: string,
   ownerAddress: string
 ) {
   return db
@@ -6807,13 +7014,48 @@ export async function listPreparedGasTankConfidentialSetupOperations(
     .from(gasTankOperations)
     .where(and(
       eq(gasTankOperations.workspaceId, workspaceId),
-      eq(gasTankOperations.operationType, "confidential_account_setup"),
+      eq(gasTankOperations.operationType, operationType),
       eq(gasTankOperations.status, "prepared"),
       isNotNull(gasTankOperations.transactionSignature),
       sql`${gasTankOperations.operationData}->>'ownerAddress' = ${ownerAddress}`
     ))
     .orderBy(asc(gasTankOperations.createdAt))
     .limit(101);
+}
+
+/** Finds only prepared confidential-account sponsorships owned by this contributor. */
+export async function listPreparedGasTankConfidentialSetupOperations(
+  db: Database,
+  workspaceId: string,
+  ownerAddress: string
+) {
+  return listPreparedGasTankOperationsForOwner(
+    db, workspaceId, "confidential_account_setup", ownerAddress
+  );
+}
+
+/** Sponsored operations whose fee and rent reservations are not yet reconciled to a final outcome. */
+export async function listInFlightGasTankOperations(
+  db: Database,
+  workspaceId: string
+) {
+  return db
+    .select({
+      id: gasTankOperations.id,
+      operationType: gasTankOperations.operationType,
+      status: gasTankOperations.status,
+      transactionSignature: gasTankOperations.transactionSignature,
+      feeLamports: gasTankOperations.feeLamports,
+      operationData: gasTankOperations.operationData,
+      updatedAt: gasTankOperations.updatedAt
+    })
+    .from(gasTankOperations)
+    .where(and(
+      eq(gasTankOperations.workspaceId, workspaceId),
+      inArray(gasTankOperations.status, ["preparing", "prepared"])
+    ))
+    .orderBy(asc(gasTankOperations.createdAt))
+    .limit(501);
 }
 
 /** Reconciles a sponsored setup only when finalized owner, mint, ATA, and transaction identity agree. */

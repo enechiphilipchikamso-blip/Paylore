@@ -136,7 +136,7 @@ describe("payroll sponsor route", () => {
     mocks.verifyPayrollClaimTransaction.mockResolvedValue(undefined);
     mocks.recordPayrollClaimSubmission.mockResolvedValue({ status: "committed", submittedCount: 1, totalCount: 1 });
     mocks.readSolanaRpc.mockImplementation(async (method: string) => method === "getSignatureStatuses" ? { value: [null] } : 121);
-    mocks.getWorkspaceSubscription.mockResolvedValue({ status: "active" });
+    mocks.getWorkspaceSubscription.mockResolvedValue({ status: "active", periodEnd: new Date("2999-01-01T00:00:00.000Z") });
     mocks.loadPayloreConfig.mockReturnValue({
       PAYLORE_PAYROLL_PROGRAM_ID: "payroll-program",
       PAYLORE_WRAPPED_USDC_MINT: "wrapped-usdc-mint"

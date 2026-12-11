@@ -37,7 +37,7 @@ describe("workspace contributor directory API", () => {
     mocks.getDatabase.mockReturnValue({});
     mocks.getSessionState.mockResolvedValue({ status: "authenticated", session: { userId: "admin-user", walletAddress: "admin-wallet" } });
     mocks.getWorkspaceForUser.mockResolvedValue({ role: "organization_admin" });
-    mocks.getWorkspaceSubscription.mockResolvedValue({ status: "active" });
+    mocks.getWorkspaceSubscription.mockResolvedValue({ status: "active", periodEnd: new Date("2999-01-01T00:00:00.000Z") });
     mocks.isValidSolanaAddress.mockReturnValue(true);
     mocks.listWorkspaceContributors.mockResolvedValue([contributor]);
     mocks.insertWorkspaceContributors.mockResolvedValue([contributor]);

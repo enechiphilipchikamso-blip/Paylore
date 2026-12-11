@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import {
   getWorkspaceGasTank,
   getWorkspaceGasTankSponsorshipWindow,
+  listGasTankUnsolicitedInbound,
   listWorkspaceGasTankOperations,
   listWorkspaceLedgerEntries
 } from "@paylore/database";
@@ -14,6 +15,8 @@ import { GasTankActions } from "../../../../components/workspace/GasTankActions"
 import { getWorkspacePageContext } from "../../../../server/workspace-page-context";
 import { getWorkspaceGasTankSnapshot } from "../../../../server/gas-tank";
 import { logServerFailure } from "../../../../server/server-error-log";
+import { readWorkspaceEntitlement } from "../../../../server/workspace-entitlement";
+import { readArchiveBudgetOverview } from "../../../../server/archive-sponsor-budget";
 
 export const metadata: Metadata = {
   title: "Gas Tank",
@@ -32,7 +35,14 @@ export default async function WorkspaceGasTankPage({
     workspaceId,
     `/workspace/${workspaceId}/gas-tank`
   );
-  if (context.workspace.role === "contributor") notFound();
+  // Gas Tank balance, funding, the frozen Archive budget and unsolicited inbound
+  // activity are administration information: only Organization Administrators
+  // see this page. Finance/Auditor and Contributor members get the same
+  // not-found response as for any page that does not exist for them.
+  if (context.workspace.role !== "organization_admin") notFound();
+
+  const { entitlement } = await readWorkspaceEntitlement(context.db, workspaceId);
+  const archive = entitlement === "archive";
 
   let gasTank: {
     address: string;
@@ -126,6 +136,21 @@ export default async function WorkspaceGasTankPage({
       entry.transactionSignature
   );
 
+  // The Archive budget is frozen at the paid-through boundary and enforced by
+  // the server's sponsor policy; later inbound SOL never raises it.
+  const archiveBudget = archive
+    ? await readArchiveBudgetOverview(context.db, workspaceId)
+    : null;
+  const unsolicitedInbound = (await listGasTankUnsolicitedInbound(context.db, workspaceId))
+    .map((entry) => ({
+      signature: entry.signature,
+      lamports: entry.lamports,
+      source: entry.source,
+      recordedAt: entry.recordedAt instanceof Date
+        ? entry.recordedAt.toISOString()
+        : String(entry.recordedAt)
+    }));
+
   return (
     <div className="protected-wrap workspace-page">
       <WorkspaceNavigation
@@ -155,7 +180,10 @@ export default async function WorkspaceGasTankPage({
           workspaceId={workspaceId}
           walletAddress={context.session.walletAddress}
           gasTank={gasTank}
-          canManage={context.workspace.role === "organization_admin"}
+          canManage
+          archive={archive}
+          archiveBudget={archiveBudget}
+          unsolicitedInbound={unsolicitedInbound}
           latestFunding={latestFunding
             ? {
                 signature: latestFunding.transactionSignature!,

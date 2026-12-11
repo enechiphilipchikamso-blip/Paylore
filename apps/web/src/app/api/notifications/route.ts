@@ -2,12 +2,14 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import {
   listUserNotifications,
+  listWorkspaceMemberships,
   markAllUserNotificationsRead,
   markUserNotificationRead
 } from "@paylore/database";
 import { clearSessionCookie, getSessionState } from "../../../server/session";
 import { assertSameOrigin, RequestSecurityError } from "../../../server/security";
 import { getDatabase } from "../../../server/db";
+import { presentNotificationsForRoles } from "../../../server/notification-policy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -21,12 +23,18 @@ export async function GET() {
       { status: 401 }
     );
   }
-  const notifications = await listUserNotifications(
-    getDatabase(),
-    session.session.userId
+  const db = getDatabase();
+  const [notifications, memberships] = await Promise.all([
+    listUserNotifications(db, session.session.userId),
+    listWorkspaceMemberships(db, session.session.userId)
+  ]);
+  // Links are resolved for the reader's CURRENT role in each notice's own
+  // workspace. A former member has no role there, so only account-level links remain.
+  const roles = new Map(
+    memberships.map((membership) => [membership.workspaceId, membership.role] as const)
   );
   return NextResponse.json(
-    { notifications },
+    { notifications: presentNotificationsForRoles(notifications, roles) },
     { headers: { "Cache-Control": "no-store" } }
   );
 }

@@ -1,9 +1,10 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { listUserNotifications } from "@paylore/database";
+import { listUserNotifications, listWorkspaceMemberships } from "@paylore/database";
 import { NotificationCenter } from "../../components/workspace/NotificationCenter";
 import { getDatabase } from "../../server/db";
+import { presentNotificationsForRoles } from "../../server/notification-policy";
 import { getSessionState } from "../../server/session";
 
 export const metadata: Metadata = {
@@ -18,9 +19,14 @@ export default async function NotificationsPage() {
   if (session.status !== "authenticated") {
     redirect("/auth?next=%2Fnotifications");
   }
-  const notifications = await listUserNotifications(
-    getDatabase(),
-    session.session.userId
+  const db = getDatabase();
+  const [rows, memberships] = await Promise.all([
+    listUserNotifications(db, session.session.userId),
+    listWorkspaceMemberships(db, session.session.userId)
+  ]);
+  const notifications = presentNotificationsForRoles(
+    rows,
+    new Map(memberships.map((membership) => [membership.workspaceId, membership.role] as const))
   );
   return (
     <main className="protected-wrap workspace-page">

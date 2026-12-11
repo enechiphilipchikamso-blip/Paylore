@@ -4,6 +4,7 @@ import {
   findWorkspaceContributorByWallet,
   getContributorConfidentialAccount,
   getWorkspaceForUser,
+  getWorkspaceGasTank,
   recordWorkspaceNonFinancialOutcome,
   recordVerifiedPublicCashOutLedger
 } from "@paylore/database";
@@ -111,6 +112,14 @@ export async function POST(
       }
       throw error;
     }
+    // The ledger records who really paid the network fee, as read from the finalized
+    // transaction. Only the workspace Gas Tank's own payment is labelled as sponsored.
+    const gasTank = await getWorkspaceGasTank(db, workspaceId);
+    const feePayerKind = verified.feePayerAddress === walletAddress
+      ? "contributor_wallet" as const
+      : gasTank && verified.feePayerAddress === gasTank.address
+        ? "workspace_gas_tank" as const
+        : "other" as const;
     const recorded = await recordVerifiedPublicCashOutLedger(db, {
       workspaceId,
       contributorId: contributor.id,
@@ -120,7 +129,9 @@ export async function POST(
       amountBaseUnits: verified.amountBaseUnits,
       mint: verified.mint,
       sourceTokenAccount: verified.sourceTokenAccount,
-      destinationTokenAccount: verified.destinationTokenAccount
+      destinationTokenAccount: verified.destinationTokenAccount,
+      feePayerAddress: verified.feePayerAddress,
+      feePayerKind
     });
     if (recorded.status === "conflict" || recorded.status === "not_found") {
       return NextResponse.json({

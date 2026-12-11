@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
 import {
   getActiveWorkspaceReserveFundingOperation,
-  getWorkspaceForUser,
-  getWorkspaceSubscription
+  getWorkspaceForUser
 } from "@paylore/database";
 import { z } from "zod";
 import { clearSessionCookie, getSessionState } from "../../../../../../../server/session";
@@ -20,6 +19,7 @@ import {
   completeWorkspaceReserveConfidentialFunding,
   WorkspaceReserveInitializationError
 } from "../../../../../../../server/solana/workspace-reserve";
+import { denyPaidOnlyOperation } from "../../../../../../../server/workspace-entitlement";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -54,10 +54,8 @@ async function authenticatedReserveAdmin(
   if (!membership || membership.role !== "organization_admin") {
     return { ok: false, response: NextResponse.json({ error: "workspace_access_denied" }, { status: 403 }) };
   }
-  const subscription = await getWorkspaceSubscription(db, workspaceId);
-  if (subscription?.status !== "active" && subscription?.status !== "cancel_scheduled") {
-    return { ok: false, response: NextResponse.json({ error: "workspace_read_only" }, { status: 409 }) };
-  }
+  const archiveDenial = await denyPaidOnlyOperation(db, workspaceId, "reserve_funding");
+  if (archiveDenial) return { ok: false, response: archiveDenial };
   return { ok: true, db, walletAddress: session.session.walletAddress };
 }
 

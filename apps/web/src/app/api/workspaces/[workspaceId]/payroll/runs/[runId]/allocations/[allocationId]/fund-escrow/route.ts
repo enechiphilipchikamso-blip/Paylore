@@ -8,6 +8,8 @@ import {
   fundUnclaimedPayrollClaimEscrow,
   PayrollConfidentialSettlementError
 } from "../../../../../../../../../../server/solana/payroll-confidential-settlement";
+import { ArchiveSponsorBudgetError } from "../../../../../../../../../../server/archive-sponsor-budget";
+import { denyPaidOnlyOperation } from "../../../../../../../../../../server/workspace-entitlement";
 
 type RouteContext = {
   params: Promise<{ workspaceId: string; runId: string; allocationId: string }>;
@@ -32,6 +34,10 @@ export async function POST(request: Request, { params }: RouteContext): Promise<
     if (!membership || membership.role !== "organization_admin") {
       return NextResponse.json({ error: "workspace_access_denied" }, { status: 403 });
     }
+    // Funding a claim escrow moves reserve funds and spends Gas Tank SOL, and it is
+    // not one of the four sponsored families, so a Read-Only Archive refuses it.
+    const denied = await denyPaidOnlyOperation(db, workspaceId, "payroll_escrow_funding", membership.role);
+    if (denied) return denied;
 
     const result = await fundUnclaimedPayrollClaimEscrow(db, {
       workspaceId, runId, allocationId
@@ -59,6 +65,14 @@ export async function POST(request: Request, { params }: RouteContext): Promise<
   } catch (error) {
     if (error instanceof RequestSecurityError) {
       return NextResponse.json({ error: "request_not_allowed" }, { status: 403 });
+    }
+    if (error instanceof ArchiveSponsorBudgetError) {
+      // The budget guard refuses paid-only signing in Archive even if a caller got past the route.
+      logServerRejection("payroll_claim_escrow_funding_archive_refused", error.code, 409, logContext);
+      return NextResponse.json({ error: "workspace_read_only" }, {
+        status: 409,
+        headers: { "Cache-Control": "no-store" }
+      });
     }
     if (error instanceof PayrollConfidentialSettlementError) {
       logServerRejection("payroll_claim_escrow_funding_rejected", error.code, error.statusCode, logContext);

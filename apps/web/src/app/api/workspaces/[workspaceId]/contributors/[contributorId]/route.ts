@@ -2,13 +2,13 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import {
   getWorkspaceForUser,
-  getWorkspaceSubscription,
   updateContributorAdministrativeMetadata
 } from "@paylore/database";
 import { clearSessionCookie, getSessionState } from "../../../../../../server/session";
 import { assertSameOrigin, RequestSecurityError } from "../../../../../../server/security";
 import { getDatabase } from "../../../../../../server/db";
 import { logServerFailure } from "../../../../../../server/server-error-log";
+import { denyPaidOnlyOperation } from "../../../../../../server/workspace-entitlement";
 
 const metadataSchema = z.object({
   organizationLabel: z.string().trim().max(120).nullable().optional(),
@@ -42,10 +42,8 @@ export async function PATCH(
     if (!membership || membership.role !== "organization_admin") {
       return NextResponse.json({ error: "workspace_access_denied" }, { status: 403 });
     }
-    const subscription = await getWorkspaceSubscription(db, workspaceId);
-    if (subscription?.status !== "active" && subscription?.status !== "cancel_scheduled") {
-      return NextResponse.json({ error: "workspace_read_only" }, { status: 409 });
-    }
+    const archiveDenial = await denyPaidOnlyOperation(db, workspaceId, "contributor_manage");
+    if (archiveDenial) return archiveDenial;
     const parsed = metadataSchema.safeParse(await request.json());
     if (!parsed.success) {
       return NextResponse.json({ error: "invalid_contributor_update" }, { status: 400 });

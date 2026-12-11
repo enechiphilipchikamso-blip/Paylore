@@ -345,33 +345,9 @@ export default async function WorkspacePage({
           </div>
         ) : null}
 
-        {subscription.status === "archived" ? (
+        {workspace.role === "contributor" ? (
           <>
-            <div className="state-callout" data-state="partial" role="status">
-              <span className="state-callout__signal" aria-hidden="true" />
-              <p>Read-Only Archive</p>
-            </div>
-            <h2>Read-Only Archive</h2>
-            <p>
-              This workspace subscription has expired. Existing qualifying
-              claims and obligations remain available for settlement, but new
-              paid-only changes are unavailable until the workspace is renewed.
-            </p>
-            {workspace.role === "organization_admin" ? (
-              <Link className="button" href={`/workspace/${workspaceId}/billing`}>
-                Renew workspace
-              </Link>
-            ) : null}
-            {workspace.role === "finance_auditor" ? (
-              <p>Finance and audit records remain available in read-only mode.</p>
-            ) : null}
-            {workspace.role === "contributor" ? (
-              <p>Outstanding contributor obligations remain available for settlement according to the product rules.</p>
-            ) : null}
-          </>
-        ) : workspace.role === "contributor" ? (
-          <>
-            {/* Contributors are not responsible for the workspace subscription; they only need their own access context. */}
+            {/* Contributors never see the workspace subscription, its paid-through date or any Read-Only Archive state: they only need their own access context, in Active and in Archive alike. */}
             <h2>Signed in to {workspace.workspaceName}</h2>
             <dl className="reserve-facts">
               <div><dt>Your role</dt><dd>Contributor</dd></div>
@@ -381,6 +357,30 @@ export default async function WorkspacePage({
               </div>
             </dl>
             <p>Use the wallet shown above for every claim and confidential balance action in this workspace.</p>
+          </>
+        ) : subscription.status === "archived" ? (
+          <>
+            <div className="state-callout" data-state="partial" role="status">
+              <span className="state-callout__signal" aria-hidden="true" />
+              <p>Read-Only Archive</p>
+            </div>
+            <h2>Read-Only Archive</h2>
+            {workspace.role === "organization_admin" ? (
+              <>
+                <p>
+                  This workspace subscription has expired. Historical records,
+                  exports, billing review and manual renewal remain available, as
+                  does recovery of qualifying unclaimed allocations. New payroll,
+                  contributor changes, settings changes, Reserve funding and Gas
+                  Tank funding are unavailable until the workspace is renewed.
+                </p>
+                <Link className="button" href={`/workspace/${workspaceId}/billing`}>
+                  Renew workspace
+                </Link>
+              </>
+            ) : (
+              <p>Finance and audit records remain available in read-only mode.</p>
+            )}
           </>
         ) : (
           <>

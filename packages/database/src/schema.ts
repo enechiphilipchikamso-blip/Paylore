@@ -874,6 +874,85 @@ export const gasTankOperations =
     ]
   );
 
+// One immutable Archive sponsor budget per paid-through boundary. The cap is written
+// once at the verified Active-to-Archive transition and is never updated; spending is
+// tracked only in gas_tank_archive_budget_entries, never by the on-chain balance.
+export const gasTankArchiveBudgets =
+  pgTable(
+    "gas_tank_archive_budgets",
+    {
+      id: uuid("id").defaultRandom().primaryKey(),
+      workspaceId: uuid("workspace_id")
+        .notNull()
+        .references(() => workspaces.id, { onDelete: "cascade" }),
+      paidThroughBoundary: timestamp("paid_through_boundary", {
+        withTimezone: true
+      }).notNull(),
+      archiveSponsorBudgetCapLamports: text(
+        "archive_sponsor_budget_cap_lamports"
+      ).notNull(),
+      snapshot: jsonb("snapshot").notNull().default({}),
+      frozenAt: timestamp("frozen_at", { withTimezone: true })
+        .notNull()
+        .defaultNow()
+    },
+    (table) => [
+      uniqueIndex("gas_tank_archive_budgets_workspace_boundary_uq").on(
+        table.workspaceId,
+        table.paidThroughBoundary
+      ),
+      check(
+        "gas_tank_archive_budgets_cap_digits",
+        sql`${table.archiveSponsorBudgetCapLamports} ~ '^[0-9]+$'`
+      )
+    ]
+  );
+
+// Durable reserve/settle/release ledger. Remaining = cap - reserved - settled, computed
+// while the budget row is locked so concurrent reservations cannot overspend.
+export const gasTankArchiveBudgetEntries =
+  pgTable(
+    "gas_tank_archive_budget_entries",
+    {
+      id: uuid("id").defaultRandom().primaryKey(),
+      budgetId: uuid("budget_id")
+        .notNull()
+        .references(() => gasTankArchiveBudgets.id, { onDelete: "cascade" }),
+      workspaceId: uuid("workspace_id")
+        .notNull()
+        .references(() => workspaces.id, { onDelete: "cascade" }),
+      idempotencyKey: text("idempotency_key").notNull(),
+      operationType: text("operation_type").notNull(),
+      status: text("status").notNull().default("reserved"),
+      reservedLamports: text("reserved_lamports").notNull(),
+      settledLamports: text("settled_lamports"),
+      recentBlockhash: text("recent_blockhash"),
+      transactionSignature: text("transaction_signature"),
+      releaseReason: text("release_reason"),
+      createdAt: timestamp("created_at", { withTimezone: true })
+        .notNull()
+        .defaultNow(),
+      updatedAt: timestamp("updated_at", { withTimezone: true })
+        .notNull()
+        .defaultNow(),
+      resolvedAt: timestamp("resolved_at", { withTimezone: true })
+    },
+    (table) => [
+      uniqueIndex("gas_tank_archive_budget_entries_key_uq").on(
+        table.budgetId,
+        table.idempotencyKey
+      ),
+      uniqueIndex("gas_tank_archive_budget_entries_signature_uq").on(
+        table.budgetId,
+        table.transactionSignature
+      ),
+      index("gas_tank_archive_budget_entries_status_idx").on(
+        table.budgetId,
+        table.status
+      )
+    ]
+  );
+
 export const payrollRuns =
   pgTable(
     "payroll_runs",
@@ -1263,6 +1342,10 @@ export const workspaceNotifications =
       title: text("title").notNull(),
       body: text("body").notNull(),
       destination: text("destination"),
+      // Who may ever read this notice: organization_admin, finance_visible
+      // (admins and finance/auditors) or contributor_self (the addressed contributor).
+      // The default fails closed so an unclassified notice reaches administrators only.
+      audience: text("audience").notNull().default("organization_admin"),
       readAt: timestamp("read_at", { withTimezone: true }),
       createdAt: timestamp("created_at", { withTimezone: true })
         .notNull()

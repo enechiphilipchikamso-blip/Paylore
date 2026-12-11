@@ -31,6 +31,7 @@ import {
 import { loadPayloreConfig } from "../config";
 import { withWorkspaceReserveKey } from "../reserve";
 import { withWorkspaceGasTankKey } from "../gas-tank";
+import { createBudgetedGasTankSigner } from "../archive-sponsor-budget";
 import { logServerFailure, logServerRejection } from "../server-error-log";
 import {
   getFinalizedPayrollClaimState, verifyPayrollRecoveryTransaction
@@ -337,7 +338,17 @@ async function recoverPayrollAllocationWithinBudget(
     const signer = await createKeyPairSignerFromBytes(privateBytes);
     if (signer.address !== reserve.address) throw new PayrollConfidentialRecoveryError("workspace_reserve_key_mismatch", 503);
     return withWorkspaceGasTankKey(db, input.workspaceId, async (gasTankPrivateBytes) => {
-    const gasSigner = await createKeyPairSignerFromBytes(gasTankPrivateBytes);
+    // Recovery of a qualifying UNCLAIMED allocation may use the frozen Archive
+    // budget; the guard reserves each transaction's maximum fee before signing.
+    const gasSigner = createBudgetedGasTankSigner(
+      await createKeyPairSignerFromBytes(gasTankPrivateBytes),
+      {
+        db,
+        workspaceId: input.workspaceId,
+        operation: "payroll_recovery",
+        operationKey: `payroll-recovery:${input.allocationId}`
+      }
+    );
     const gasBalance = await createSolanaRpc(rpcEndpoint()).getBalance(gasSigner.address, { commitment: "confirmed" }).send();
     // @solana/kit returns lamports as a bigint; Number.isSafeInteger(bigint)
     // is always false, which previously rejected every funded Gas Tank.

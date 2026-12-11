@@ -30,7 +30,7 @@ describe("workspace-local contributor profile updates", () => {
     mocks.getDatabase.mockReturnValue({});
     mocks.getSessionState.mockResolvedValue({ status: "authenticated", session: { userId: "admin-user", walletAddress: "admin-wallet" } });
     mocks.getWorkspaceForUser.mockResolvedValue({ role: "organization_admin" });
-    mocks.getWorkspaceSubscription.mockResolvedValue({ status: "active" });
+    mocks.getWorkspaceSubscription.mockResolvedValue({ status: "active", periodEnd: new Date("2999-01-01T00:00:00.000Z") });
     mocks.updateContributorAdministrativeMetadata.mockResolvedValue({ id: "contributor-a", organizationLabel: "Research", adminNote: "Review quarterly" });
   });
   it("updates only workspace-scoped administrator metadata", async () => {

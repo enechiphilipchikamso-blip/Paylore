@@ -77,7 +77,7 @@ describe("workspace Reserve ordinary-USDC funding route", () => {
       session: { userId: "user-a", walletAddress: "admin-wallet" }
     });
     mocks.getWorkspaceForUser.mockResolvedValue({ role: "organization_admin" });
-    mocks.getWorkspaceSubscription.mockResolvedValue({ status: "active" });
+    mocks.getWorkspaceSubscription.mockResolvedValue({ status: "active", periodEnd: new Date("2999-01-01T00:00:00.000Z") });
     mocks.getActiveWorkspaceReserveFundingOperation.mockResolvedValue(null);
     mocks.prepareReserveWrapFunding.mockResolvedValue({
       status: "prepared",

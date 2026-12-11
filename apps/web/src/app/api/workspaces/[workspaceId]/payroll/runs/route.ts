@@ -4,7 +4,6 @@ import {
   createPayrollDraft,
   getWorkspaceDeletionState,
   getWorkspaceForUser,
-  getWorkspaceSubscription,
   listWorkspaceContributors,
   listWorkspacePayrollRuns
 } from "@paylore/database";
@@ -22,6 +21,7 @@ import {
   type PayrollContributor
 } from "../../../../../../server/payroll-parser";
 import { logServerFailure } from "../../../../../../server/server-error-log";
+import { denyPaidOnlyOperation } from "../../../../../../server/workspace-entitlement";
 
 type RouteContext = {
   params: Promise<{ workspaceId: string }>;
@@ -80,19 +80,8 @@ export async function POST(request: Request, { params }: RouteContext) {
         { status: 403 }
       );
     }
-    const subscription = await getWorkspaceSubscription(
-      access.db,
-      workspaceId
-    );
-    if (
-      subscription?.status !== "active" &&
-      subscription?.status !== "cancel_scheduled"
-    ) {
-      return NextResponse.json(
-        { error: "workspace_read_only" },
-        { status: 409 }
-      );
-    }
+    const archiveDenial = await denyPaidOnlyOperation(access.db, workspaceId, "payroll_create");
+    if (archiveDenial) return archiveDenial;
 
     if (Number(request.headers.get("content-length") ?? 0) > 5 * 1024 * 1024 + 4096) {
       return NextResponse.json({ error: "file_too_large" }, { status: 413 });

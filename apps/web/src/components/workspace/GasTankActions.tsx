@@ -167,11 +167,127 @@ function SponsorshipWindowNotice({ window: usage }: { window: SponsorshipWindow 
   );
 }
 
+export type ArchiveBudgetView =
+  | { state: "not_archive" | "no_budget" | "reconciling" }
+  | {
+      state: "frozen";
+      paidThroughBoundary: string;
+      frozenAt: string;
+      capLamports: string;
+      reservedLamports: string;
+      settledLamports: string;
+      remainingLamports: string;
+    };
+
+export type UnsolicitedInboundView = {
+  signature: string | null;
+  lamports: string | null;
+  source: string | null;
+  recordedAt: string;
+};
+
+/**
+ * Administrator-only view of a Read-Only Archive Gas Tank: the budget frozen at
+ * the paid-through boundary, and inbound SOL that arrived afterwards. Neither
+ * renews the workspace nor raises the budget.
+ */
+function ArchiveGasTankPanel({
+  budget,
+  inbound
+}: {
+  budget: ArchiveBudgetView | null;
+  inbound: UnsolicitedInboundView[];
+}) {
+  return (
+    <>
+      <section className="reserve-summary" aria-labelledby="gas-tank-archive-heading">
+        <h3 id="gas-tank-archive-heading">Read-Only Archive sponsorship budget</h3>
+        <div className="state-callout" data-state="partial" role="status">
+          <span className="state-callout__signal" aria-hidden="true" />
+          <p>
+            This workspace is a Read-Only Archive, so the Gas Tank cannot be
+            funded. Only qualifying claims, confidential-account closures,
+            cash-outs and recoveries can use the budget below, which was frozen
+            when the paid period ended. Renew the workspace to restore Active
+            status and Gas Tank funding.
+          </p>
+        </div>
+        {budget?.state === "frozen" ? (
+          <dl className="billing-period">
+            <div>
+              <dt>Frozen budget</dt>
+              <dd>{formatSol(budget.capLamports)} SOL</dd>
+            </div>
+            <div>
+              <dt>Remaining</dt>
+              <dd>{formatSol(budget.remainingLamports)} SOL</dd>
+            </div>
+            <div>
+              <dt>Reserved for in-flight transactions</dt>
+              <dd>{formatSol(budget.reservedLamports)} SOL</dd>
+            </div>
+            <div>
+              <dt>Spent on network fees and rent</dt>
+              <dd>{formatSol(budget.settledLamports)} SOL</dd>
+            </div>
+            <div>
+              <dt>Frozen at</dt>
+              <dd>{new Date(budget.frozenAt).toLocaleString()}</dd>
+            </div>
+          </dl>
+        ) : (
+          <p>
+            {budget?.state === "reconciling"
+              ? "The Archive budget is being reconciled and is not shown until reconciliation completes. Qualifying sponsored operations stay paused until then."
+              : "No Archive sponsorship budget has been established. Qualifying sponsored operations are unavailable; renew the workspace to restore them."}
+          </p>
+        )}
+      </section>
+      <section className="reserve-summary" aria-labelledby="gas-tank-inbound-heading">
+        <h3 id="gas-tank-inbound-heading">Unsolicited inbound Gas Tank activity</h3>
+        <p>
+          SOL that reached the Gas Tank after the paid period ended is recorded
+          here. It does not renew the workspace, restore Active status or raise
+          the Archive budget.
+        </p>
+        {inbound.length === 0 ? (
+          <p>No unsolicited inbound activity has been recorded.</p>
+        ) : (
+          <ul>
+            {inbound.map((entry) => (
+              <li key={`${entry.signature ?? "unknown"}-${entry.recordedAt}`}>
+                {entry.lamports ? `${formatSol(entry.lamports)} SOL` : "Amount unavailable"}
+                {" · "}
+                {new Date(entry.recordedAt).toLocaleString()}
+                {entry.signature ? (
+                  <>
+                    {" · "}
+                    <a
+                      href={solanaExplorerTransactionUrl(entry.signature)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      View on Solana Explorer
+                    </a>
+                  </>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </>
+  );
+}
+
 export function GasTankActions({
   workspaceId,
   walletAddress,
   gasTank,
-  canManage,
+  canManage: canManageRole,
+  archive = false,
+  archiveBudget = null,
+  unsolicitedInbound = [],
   latestFunding,
   operations,
   sponsorshipWindow = null
@@ -187,6 +303,10 @@ export function GasTankActions({
     updatedAt: string;
   } | null;
   canManage: boolean;
+  /** True in Read-Only Archive: no Gas Tank top-up, setup or backup action is offered. */
+  archive?: boolean;
+  archiveBudget?: ArchiveBudgetView | null;
+  unsolicitedInbound?: UnsolicitedInboundView[];
   latestFunding: {
     signature: string;
     amountLamports: string | null;
@@ -204,6 +324,9 @@ export function GasTankActions({
   sponsorshipWindow?: SponsorshipWindow | null;
 }) {
   const router = useRouter();
+  // Setup, backup verification and funding are administration actions that are
+  // unavailable in Read-Only Archive, whatever the role.
+  const canManage = canManageRole && !archive;
   const [busy, setBusy] = useState(false);
   const [copyingAddress, setCopyingAddress] = useState(false);
   const [amount, setAmount] = useState("");
@@ -580,9 +703,14 @@ export function GasTankActions({
         </p>
       ) : null}
       {!gasTank ? (
+        <>
         <section className="reserve-summary">
           <h3>Gas Tank setup is required</h3>
-          <p>Gas Tank setup is required before Paylore can sponsor supported operations.</p>
+          <p>
+            {archive
+              ? "This workspace is a Read-Only Archive, so the Gas Tank cannot be set up. Renew the workspace to restore Active status, then set up the Gas Tank."
+              : "Gas Tank setup is required before Paylore can sponsor supported operations."}
+          </p>
           {canManage ? (
             <button
               className="button"
@@ -595,6 +723,10 @@ export function GasTankActions({
             </button>
           ) : null}
         </section>
+        {archive ? (
+          <ArchiveGasTankPanel budget={archiveBudget} inbound={unsolicitedInbound} />
+        ) : null}
+        </>
       ) : (
         <>
           <section className="reserve-summary">
@@ -662,7 +794,11 @@ export function GasTankActions({
           {gasTank.lowBalance ? (
             <div className="state-callout" data-state="partial" role="status">
               <span className="state-callout__signal" aria-hidden="true" />
-              <p>Gas Tank balance is low. Fund it before the next sponsored operation.</p>
+              <p>
+                {archive
+                  ? "Gas Tank balance is low. The Gas Tank cannot be funded while the workspace is a Read-Only Archive."
+                  : "Gas Tank balance is low. Fund it before the next sponsored operation."}
+              </p>
             </div>
           ) : null}
           {canManage ? (
@@ -742,6 +878,9 @@ export function GasTankActions({
                 )}
               </div>
             </section>
+          ) : null}
+          {archive ? (
+            <ArchiveGasTankPanel budget={archiveBudget} inbound={unsolicitedInbound} />
           ) : null}
         </>
       )}

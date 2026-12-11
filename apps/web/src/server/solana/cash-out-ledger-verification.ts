@@ -102,6 +102,47 @@ function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
     left.every((value, index) => value === right[index]);
 }
 
+/**
+ * Token-2022 `ConfidentialTransferInstruction::Withdraw` data: the two discriminator
+ * bytes, a u64 amount, a u8 decimals value, the 36-byte decryptable balance, then the
+ * equality and range proof offsets as two i8 values.
+ */
+const WITHDRAW_INSTRUCTION_DATA_LENGTH = 49;
+const WITHDRAW_EQUALITY_OFFSET_INDEX = 47;
+const WITHDRAW_RANGE_OFFSET_INDEX = 48;
+
+/**
+ * Where the owner sits in a Withdraw instruction. The accounts are the token account,
+ * the mint, then one account per proof the instruction consumes, then the owner. A
+ * proof pre-verified into a context state account (offset 0) takes an account of its
+ * own, and proofs read from the instructions sysvar share one. The Paylore withdrawals
+ * use two context state accounts: `[token, mint, equality, range, owner]`.
+ */
+function withdrawOwnerIndex(data: Uint8Array): number | null {
+  if (data.length !== WITHDRAW_INSTRUCTION_DATA_LENGTH) return null;
+  let proofAccounts = 0;
+  let instructionsSysvarConsumed = false;
+  for (const offset of [
+    data[WITHDRAW_EQUALITY_OFFSET_INDEX],
+    data[WITHDRAW_RANGE_OFFSET_INDEX]
+  ]) {
+    if (offset === 0) {
+      proofAccounts += 1;
+    } else if (!instructionsSysvarConsumed) {
+      instructionsSysvarConsumed = true;
+      proofAccounts += 1;
+    }
+  }
+  return 2 + proofAccounts;
+}
+
+/** The account that paid the network fee. A legacy or v0 message always lists it first. */
+function feePayerOf(keys: string[]): string {
+  const feePayer = keys[0];
+  if (!feePayer) throw new CashOutLedgerVerificationError("cash_out_fee_payer_not_verified", 409);
+  return feePayer;
+}
+
 function positiveAmount(value: string): bigint {
   if (!/^[1-9][0-9]{0,19}$/.test(value)) {
     throw new CashOutLedgerVerificationError("cash_out_amount_invalid", 400);
@@ -213,6 +254,8 @@ export async function verifyFinalizedCashOutTransaction(input: {
   mint: string;
   sourceTokenAccount: string;
   destinationTokenAccount: string;
+  /** The account that actually paid the network fee, read from the finalized transaction. */
+  feePayerAddress: string;
 }> {
   const amount = positiveAmount(input.amountBaseUnits);
   const transaction = await readSolanaRpc<FinalizedTransaction>("getTransaction", [
@@ -235,11 +278,13 @@ export async function verifyFinalizedCashOutTransaction(input: {
       const data = typeof instruction.data === "string" ? decodeBase58(instruction.data) : null;
       const accounts = accountsOf(instruction, keys);
       if (programOf(instruction, keys) !== TOKEN_2022_PROGRAM_ADDRESS ||
-          !data || data.length < 11 || data[0] !== 27 || data[1] !== 6 ||
-          accounts.length < 6 ||
+          !data || data[0] !== 27 || data[1] !== 6) return false;
+      const ownerIndex = withdrawOwnerIndex(data);
+      if (ownerIndex === null ||
+          accounts.length <= ownerIndex ||
           accounts[0] !== input.tokenAccountAddress ||
           accounts[1] !== input.wrappedMint ||
-          accounts[5] !== input.walletAddress ||
+          accounts[ownerIndex] !== input.walletAddress ||
           data[10] !== DEVNET_TOKEN_WRAP_EXPECTED.decimals) return false;
       let instructionAmount = 0n;
       for (let index = 0; index < 8; index++) {
@@ -262,7 +307,8 @@ export async function verifyFinalizedCashOutTransaction(input: {
       amountBaseUnits: amount.toString(),
       mint: input.wrappedMint,
       sourceTokenAccount: input.tokenAccountAddress,
-      destinationTokenAccount: input.tokenAccountAddress
+      destinationTokenAccount: input.tokenAccountAddress,
+      feePayerAddress: feePayerOf(keys)
     };
   }
 
@@ -336,6 +382,7 @@ export async function verifyFinalizedCashOutTransaction(input: {
     amountBaseUnits: amount.toString(),
     mint: input.circleMint,
     sourceTokenAccount: expected.sourceTokenAccount,
-    destinationTokenAccount: expected.destinationTokenAccount
+    destinationTokenAccount: expected.destinationTokenAccount,
+    feePayerAddress: feePayerOf(keys)
   };
 }

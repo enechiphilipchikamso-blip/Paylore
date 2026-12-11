@@ -4,7 +4,6 @@ import type { Database } from "@paylore/database";
 import {
   getWorkspaceForUser,
   getWorkspaceReserve,
-  getWorkspaceSubscription
 } from "@paylore/database";
 import { clearSessionCookie, getSessionState } from "../../../../../../server/session";
 import { assertSameOrigin, RequestSecurityError } from "../../../../../../server/security";
@@ -19,6 +18,7 @@ import {
   WorkspaceReserveInitializationError
 } from "../../../../../../server/solana/workspace-reserve";
 import { logServerFailure } from "../../../../../../server/server-error-log";
+import { denyPaidOnlyOperation } from "../../../../../../server/workspace-entitlement";
 
 const reserveActionSchema = z.object({
   action: z.enum(["initialize", "restore", "initialize_confidential"]).default("initialize"),
@@ -112,10 +112,8 @@ export async function POST(
     const { workspaceId } = await params;
     const access = await authorized(workspaceId);
     if (access.status === "denied") return access.response;
-    const subscription = await getWorkspaceSubscription(access.db, workspaceId);
-    if (subscription?.status !== "active" && subscription?.status !== "cancel_scheduled") {
-      return NextResponse.json({ error: "workspace_read_only" }, { status: 409 });
-    }
+    const archiveDenial = await denyPaidOnlyOperation(access.db, workspaceId, "settings_edit");
+    if (archiveDenial) return archiveDenial;
 
     let body: unknown;
     try {

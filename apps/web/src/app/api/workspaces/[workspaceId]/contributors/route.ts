@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import {
   getWorkspaceForUser,
-  getWorkspaceSubscription,
   insertWorkspaceContributors,
   listWorkspaceContributors
 } from "@paylore/database";
@@ -10,6 +9,7 @@ import { clearSessionCookie, getSessionState } from "../../../../../server/sessi
 import { assertSameOrigin, isValidSolanaAddress, RequestSecurityError } from "../../../../../server/security";
 import { getDatabase } from "../../../../../server/db";
 import { logServerFailure } from "../../../../../server/server-error-log";
+import { denyPaidOnlyOperation } from "../../../../../server/workspace-entitlement";
 
 const contributorSchema = z.object({
   displayName: z.string().trim().min(1).max(120),
@@ -81,10 +81,8 @@ export async function POST(request: Request, { params }: RouteContext): Promise<
     if (access.membership.role !== "organization_admin") {
       return NextResponse.json({ error: "workspace_access_denied" }, { status: 403 });
     }
-    const subscription = await getWorkspaceSubscription(access.db, workspaceId);
-    if (subscription?.status !== "active" && subscription?.status !== "cancel_scheduled") {
-      return NextResponse.json({ error: "workspace_read_only" }, { status: 409 });
-    }
+    const archiveDenial = await denyPaidOnlyOperation(access.db, workspaceId, "contributor_manage");
+    if (archiveDenial) return archiveDenial;
 
     const parsed = createSchema.safeParse(await request.json());
     if (!parsed.success) {

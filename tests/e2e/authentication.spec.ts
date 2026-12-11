@@ -617,5 +617,34 @@ test.describe(
     expect(sponsorBody.error).toBe("authentication_required");
     expect(JSON.stringify(sponsorBody)).not.toMatch(/privateKey|envelopeKey|transactionBase64/i);
   });
+
+  test("contributor sponsorship relays reject unauthenticated callers without revealing workspace state", async ({ request }) => {
+    const workspaceId = "00000000-0000-4000-8000-000000000001";
+    for (const relay of [
+      "contributors/me/cash-out/sponsorship",
+      "contributors/me/confidential-account/close/sponsorship"
+    ]) {
+      const url = `/api/workspaces/${workspaceId}/${relay}`;
+      const preflight = await request.get(url);
+      expect(preflight.status()).toBe(401);
+      const preflightBody = await preflight.json();
+      expect(preflightBody).toEqual({ error: "authentication_required" });
+
+      const submission = await request.post(url, {
+        headers: {
+          origin: "http://localhost:3100",
+          "content-type": "application/json"
+        },
+        data: { transactionBase64: "AAAA" }
+      });
+      expect(submission.status()).toBe(401);
+      const submissionBody = await submission.json();
+      expect(submissionBody).toEqual({ error: "authentication_required" });
+
+      expect(JSON.stringify([preflightBody, submissionBody])).not.toMatch(
+        /privateKey|envelopeKey|subscription|archive|balance|paid.?through|gas.?tank/i
+      );
+    }
+  });
   }
 );

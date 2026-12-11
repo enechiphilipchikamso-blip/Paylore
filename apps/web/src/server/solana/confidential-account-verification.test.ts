@@ -58,10 +58,10 @@ function closeInstruction(tokenAccount: string, destination: string = walletAddr
  */
 function finalizedTransaction(
   instruction: RawInstruction,
-  options: { walletSigns?: boolean; err?: unknown } = {}
+  options: { walletSigns?: boolean; err?: unknown; feePayer?: string } = {}
 ) {
   const keys = [...new Set<string>([
-    ...(options.walletSigns === false ? [gasTankAddress] : []),
+    ...(options.feePayer ? [options.feePayer] : options.walletSigns === false ? [gasTankAddress] : []),
     walletAddress,
     ...instruction.accounts,
     TOKEN_2022_PROGRAM_ADDRESS
@@ -73,7 +73,12 @@ function finalizedTransaction(
     transaction: {
       signatures: [signature],
       message: {
-        header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 1 },
+        header: {
+          // A separate fee payer and the wallet both sign; otherwise one signer.
+          numRequiredSignatures: options.feePayer ? 2 : 1,
+          numReadonlySignedAccounts: 0,
+          numReadonlyUnsignedAccounts: 1
+        },
         accountKeys: keys,
         instructions: [{
           programIdIndex: index(TOKEN_2022_PROGRAM_ADDRESS),
@@ -198,41 +203,47 @@ describe("confidential account transaction verification", () => {
     await expect(verifyConfidentialAccountClose({
       signature,
       walletAddress,
-      mintAddress
+      mintAddress,
+      requiredFeePayerAddress: gasTankAddress
     })).rejects.toThrow("not finalized successfully");
   });
 
   it("accepts an account close only when rent returns to its owner", async () => {
     const tokenAccount = await expectedAccount();
     vi.mocked(readSolanaRpc)
-      .mockResolvedValueOnce(finalizedTransaction(closeInstruction(tokenAccount)))
+      .mockResolvedValueOnce(finalizedTransaction(closeInstruction(tokenAccount), { feePayer: gasTankAddress }))
       .mockResolvedValueOnce({ value: null });
     await expect(verifyConfidentialAccountClose({
       signature,
       walletAddress,
-      mintAddress
+      mintAddress,
+      requiredFeePayerAddress: gasTankAddress
     })).resolves.toBe(tokenAccount);
 
     vi.mocked(readSolanaRpc).mockResolvedValue(
-      finalizedTransaction(closeInstruction(tokenAccount, mintAddress))
+      finalizedTransaction(closeInstruction(tokenAccount, mintAddress), { feePayer: gasTankAddress })
     );
     await expect(verifyConfidentialAccountClose({
       signature,
       walletAddress,
-      mintAddress
+      mintAddress,
+      requiredFeePayerAddress: gasTankAddress
     })).rejects.toMatchObject({ code: "confidential_account_close_mismatch" });
   });
 
   it("rejects a close that targets another owner's derived token account", async () => {
-    vi.mocked(readSolanaRpc).mockResolvedValueOnce(finalizedTransaction(closeInstruction(mintAddress)));
-    await expect(verifyConfidentialAccountClose({ signature, walletAddress, mintAddress }))
-      .rejects.toMatchObject({ code: "confidential_account_close_mismatch" });
+    vi.mocked(readSolanaRpc).mockResolvedValueOnce(
+      finalizedTransaction(closeInstruction(mintAddress), { feePayer: gasTankAddress })
+    );
+    await expect(verifyConfidentialAccountClose({
+      signature, walletAddress, mintAddress, requiredFeePayerAddress: gasTankAddress
+    })).rejects.toMatchObject({ code: "confidential_account_close_mismatch" });
   });
 
   it("rejects close confirmation if the token account still exists on-chain", async () => {
     const tokenAccount = await expectedAccount();
     vi.mocked(readSolanaRpc)
-      .mockResolvedValueOnce(finalizedTransaction(closeInstruction(tokenAccount)))
+      .mockResolvedValueOnce(finalizedTransaction(closeInstruction(tokenAccount), { feePayer: gasTankAddress }))
       .mockResolvedValueOnce({
         value: { owner: TOKEN_2022_PROGRAM_ADDRESS }
       });
@@ -240,8 +251,30 @@ describe("confidential account transaction verification", () => {
     await expect(verifyConfidentialAccountClose({
       signature,
       walletAddress,
-      mintAddress
+      mintAddress,
+      requiredFeePayerAddress: gasTankAddress
     })).rejects.toThrow("still exists");
+  });
+
+  it("does not accept a close the contributor paid for with their own wallet", async () => {
+    // CloseAccount is Gas-Tank-only: the same instruction with the wallet as fee payer is refused
+    // before the account is even looked up, so no own-SOL close can complete offboarding.
+    const tokenAccount = await expectedAccount();
+    vi.mocked(readSolanaRpc).mockResolvedValueOnce(finalizedTransaction(closeInstruction(tokenAccount)));
+    await expect(verifyConfidentialAccountClose({
+      signature, walletAddress, mintAddress, requiredFeePayerAddress: gasTankAddress
+    })).rejects.toMatchObject({ code: "confidential_account_close_not_sponsored" });
+    expect(readSolanaRpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not accept a close paid for by an address other than this workspace's Gas Tank", async () => {
+    const tokenAccount = await expectedAccount();
+    vi.mocked(readSolanaRpc).mockResolvedValueOnce(
+      finalizedTransaction(closeInstruction(tokenAccount), { feePayer: proofContextAddress })
+    );
+    await expect(verifyConfidentialAccountClose({
+      signature, walletAddress, mintAddress, requiredFeePayerAddress: gasTankAddress
+    })).rejects.toMatchObject({ code: "confidential_account_close_not_sponsored" });
   });
 
   it("raises a typed error callers can map to a rejection", () => {

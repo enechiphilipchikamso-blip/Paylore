@@ -1,11 +1,24 @@
 "use client";
 
-import { describeContributorSponsoredError } from "./gas-tank-error-messages";
+import {
+  CONFIDENTIAL_ACCOUNT_CLOSE_AUTHORIZATION_MEMO,
+  CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO
+} from "../../server/sponsored-authorization-memos";
+import {
+  confidentialAccountCloseSponsorshipUrl,
+  type CashOutPayer
+} from "./cash-out-fee-payer";
+import { createSponsoredBaseMessage } from "./sponsored-transaction-planner";
+import {
+  buildSponsoredCloseAccountPlan,
+  buildSponsoredEmptyAccountPlan,
+  buildSponsoredWithdrawPlan
+} from "./sponsored-contributor-plans";
+import { requestSponsorshipPolicy, submitSponsoredTransaction } from "./sponsored-relay-client";
 import {
   getCreateConfidentialTransferAccountInstructionPlan,
   fetchConfidentialTransferBalance,
   getApplyConfidentialPendingBalanceInstructionFromToken,
-  getEmptyConfidentialTransferAccountInstructionPlan,
   getConfidentialWithdrawInstructionPlan
 } from "@solana-program/token-2022/confidential";
 import { getConfidentialAccountClosureBlocker } from "./confidential-account-closure-policy";
@@ -25,8 +38,7 @@ import {
   TOKEN_PROGRAM_ADDRESS,
   fetchMint,
   fetchToken,
-  findAssociatedTokenPda,
-  getCloseAccountInstruction
+  findAssociatedTokenPda
 } from "@solana-program/token-2022";
 import {
   AeKey,
@@ -110,10 +122,33 @@ async function deriveWalletKeys(wallet: Wallet) {
   ) };
 }
 
+type SponsorshipOptions = {
+  feePayerAddress: string;
+  relayUrl: string;
+  /**
+   * Memo carrying the contributor's own signature on a Gas-Tank-paid transaction.
+   * Close and cash-out put it in every planned transaction from the start, so the
+   * planner budgets its bytes while packing. Setup leaves this unset and appends
+   * its own memo only to the transactions in which the contributor signs nothing.
+   */
+  authorizationMemo?: string;
+};
+
+/** The relay options for a cash-out paid by the Gas Tank; nothing for the contributor's own wallet. */
+function cashOutSponsorship(payer: CashOutPayer): SponsorshipOptions | undefined {
+  return payer.kind === "workspace_gas_tank"
+    ? {
+        feePayerAddress: payer.feePayerAddress,
+        relayUrl: payer.relayUrl,
+        authorizationMemo: CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO
+      }
+    : undefined;
+}
+
 async function executePlan(
   wallet: Wallet,
   plan: InstructionPlan,
-  sponsorship?: { feePayerAddress: string; relayUrl: string },
+  sponsorship?: SponsorshipOptions,
   simulation?: { only: boolean }
 ): Promise<string[]> {
   const rpc = createSolanaRpc(browserSolanaRpcUrl());
@@ -123,10 +158,12 @@ async function executePlan(
   );
   const planner = createTransactionPlanner({
     createTransactionMessage: () =>
-      setTransactionMessageFeePayerSigner(
-        feePayer,
-        createTransactionMessage({ version: 0 })
-      ),
+      sponsorship?.authorizationMemo !== undefined
+        ? createSponsoredBaseMessage(feePayer, owner, sponsorship.authorizationMemo)
+        : setTransactionMessageFeePayerSigner(
+            feePayer,
+            createTransactionMessage({ version: 0 })
+          ),
     onTransactionMessageUpdated: async (message) => {
       const latest = await rpc.getLatestBlockhash({ commitment: "confirmed" }).send();
       return setTransactionMessageLifetimeUsingBlockhash(
@@ -152,7 +189,9 @@ async function executePlan(
             account.role === AccountRole.WRITABLE_SIGNER)
         )
       );
-      const authorizedMessage = sponsorship && !contributorAlreadySigns
+      const authorizedMessage = sponsorship &&
+        sponsorship.authorizationMemo === undefined &&
+        !contributorAlreadySigns
         ? appendTransactionMessageInstruction({
             programAddress: address(MEMO_PROGRAM_ADDRESS),
             accounts: [{ address: owner, role: AccountRole.READONLY_SIGNER }],
@@ -175,7 +214,7 @@ async function executePlan(
       if (sponsorship) {
         if (!wallet.signTransaction) {
           throw new Error(
-            "This wallet cannot partially authorize company-sponsored confidential-account setup. No sponsored transaction was sent."
+            "This wallet cannot partially authorize company-sponsored transactions. No sponsored transaction was sent."
           );
         }
         const [signed] = await wallet.signTransaction({
@@ -196,7 +235,7 @@ async function executePlan(
         if (!signedDecoded.signatures[owner] ||
             signedDecoded.signatures[owner]!.every((byte) => byte === 0)) {
           throw new Error(
-            "The wallet did not authorize the confidential-account setup transaction."
+            "The wallet did not authorize the sponsored transaction. No transaction was submitted."
           );
         }
         const transactionBase64 = btoa(
@@ -204,37 +243,15 @@ async function executePlan(
             String.fromCharCode(byte)
           ).join("")
         );
-        const submit = async () => fetch(sponsorship.relayUrl, {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ transactionBase64 })
+        // The relay sends it, this waits for the network to finalize it, and the relay
+        // then confirms that final state. Only a confirmed `finalized` counts as done.
+        const finalizedSignature = await submitSponsoredTransaction({
+          relayUrl: sponsorship.relayUrl,
+          transactionBase64,
+          waitForFinality: (encoded) => waitForFinality(rpc, signature(encoded))
         });
-        let response = await submit();
-        let result = await response.json().catch(() => ({}));
-        if ((response.ok || response.status === 202) &&
-            typeof result.signature === "string") {
-          const submittedSignature = signature(result.signature);
-          await waitForFinality(rpc, submittedSignature);
-          response = await submit();
-          result = await response.json().catch(() => ({}));
-        }
-        if (!response.ok || typeof result.signature !== "string" || result.status !== "finalized") {
-          throw new Error(
-            result.error === "gas_tank_insufficient_balance"
-              ? "The workspace Gas Tank cannot cover the sponsored setup cost. Ask the workspace administrator to fund it; your wallet was not charged for setup."
-              : result.error === "confidential_setup_sponsorship_unavailable"
-                ? "Company-sponsored setup is unavailable under the workspace's current sponsorship policy. No contributor-paid fallback was used."
-                : result.error === "confidential_setup_sponsorship_pending" || response.status === 202
-                  ? "The sponsored transaction is still awaiting network finality. Refresh this account's status before trying setup again."
-                  : typeof result.error === "string"
-                    ? describeContributorSponsoredError(result.error, response.status)
-                    : "Company-sponsored account setup could not be reconciled. Keep the setup screen open and retry verification before starting another setup."
-          );
-        }
-        const transactionSignature = signature(result.signature);
-        signatures.push(result.signature);
-        return { signature: transactionSignature };
+        signatures.push(finalizedSignature);
+        return { signature: signature(finalizedSignature) };
       }
       const [result] = await wallet.signAndSendTransaction({
         account: wallet.account,
@@ -404,11 +421,21 @@ export async function getConfidentialBalances(
   }
 }
 
+/**
+ * Closes the contributor's confidential account. The workspace Gas Tank pays the
+ * network fee and the temporary proof rent, and the contributor authorizes every
+ * transaction with their own signature. There is deliberately no path that charges
+ * the contributor's wallet: if sponsorship is not available this throws a
+ * {@link SponsoredRelayError} whose message is the single neutral sentence, and
+ * nothing is signed or sent. Any rent the closed account returns goes to the
+ * contributor.
+ */
 export async function closeConfidentialAccount(
   wallet: Wallet,
   mintAddress: string,
   tokenAccountAddress: string,
-  eligibility: { ownerWalletAddress: string; accountStatus: string; hasOpenAllocations: boolean }
+  eligibility: { ownerWalletAddress: string; accountStatus: string; hasOpenAllocations: boolean },
+  workspaceId: string
 ): Promise<string[]> {
   const rpc = createSolanaRpc(browserSolanaRpcUrl());
   const owner = address(wallet.account.address);
@@ -422,6 +449,16 @@ export async function closeConfidentialAccount(
   if (expectedToken !== token) {
     throw new Error("The confidential account does not belong to this wallet.");
   }
+
+  // Ask for sponsorship before the wallet is asked for anything: without it the
+  // account cannot be closed, so there is nothing to prompt for.
+  const relayUrl = confidentialAccountCloseSponsorshipUrl(workspaceId);
+  const policy = await requestSponsorshipPolicy(relayUrl, mintAddress);
+  const sponsorship: SponsorshipOptions = {
+    feePayerAddress: policy.feePayerAddress,
+    relayUrl,
+    authorizationMemo: CONFIDENTIAL_ACCOUNT_CLOSE_AUTHORIZATION_MEMO
+  };
 
   const { keys } = await deriveWalletKeys(wallet);
   const secretKey = ElGamalSecretKey.fromBytes(keys.elgamalKeypair.secretKey);
@@ -455,27 +492,18 @@ export async function closeConfidentialAccount(
       throw new Error(messages[blocker]);
     }
 
-    const emptyPlan = await getEmptyConfidentialTransferAccountInstructionPlan({
+    const emptyPlan = await buildSponsoredEmptyAccountPlan({
       token,
       tokenAccount: tokenAccount.data,
-      authority: createNoopSigner(owner),
       elgamalKeypair,
-      payer: createNoopSigner(owner),
-      rpc
+      rpc,
+      owner,
+      gasTank: address(policy.feePayerAddress)
     });
-    const emptySignatures = await executePlan(wallet, emptyPlan);
-    const closedPlan = {
-      kind: "single",
-      planType: "instructionPlan",
-      instruction: getCloseAccountInstruction({
-        account: token,
-        destination: owner,
-        owner: createNoopSigner(owner)
-      })
-    } satisfies InstructionPlan;
+    const emptySignatures = await executePlan(wallet, emptyPlan, sponsorship);
     return [
       ...emptySignatures,
-      ...(await executePlan(wallet, closedPlan))
+      ...(await executePlan(wallet, buildSponsoredCloseAccountPlan({ token, owner }), sponsorship))
     ];
   } finally {
     secretKey.free();
@@ -522,12 +550,20 @@ export async function applyConfidentialPendingBalance(
   }
 }
 
+/**
+ * Withdraws available confidential balance to the contributor's public token
+ * account. The plan is built from scratch for the given payer: with the Gas Tank
+ * it is the sponsored record-staged plan relayed for the Gas Tank's signature, and
+ * with the contributor's wallet it is the contributor-paid plan the wallet signs
+ * and sends itself. Nothing signed for one payer is ever reused for the other.
+ */
 export async function withdrawConfidentialBalance(
   wallet: Wallet,
   mintAddress: string,
   tokenAccountAddress: string,
   amountBaseUnits: bigint,
-  decimals: number
+  decimals: number,
+  payer: CashOutPayer
 ): Promise<string[]> {
   const rpc = createSolanaRpc(browserSolanaRpcUrl());
   const owner = address(wallet.account.address);
@@ -549,19 +585,32 @@ export async function withdrawConfidentialBalance(
       throw new Error("The available confidential balance is lower than the requested withdrawal. Apply pending funds first if needed.");
     }
     const publicBefore = await readFinalizedTokenAccountBalance(rpc, token);
-    const plan = await getConfidentialWithdrawInstructionPlan({
-      token,
-      mint,
-      tokenAccount,
-      authority: createNoopSigner(owner),
-      amount: amountBaseUnits,
-      decimals,
-      elgamalKeypair,
-      aesKey: aeKey,
-      payer: createNoopSigner(owner),
-      rpc
-    });
-    const signatures = await executePlan(wallet, plan);
+    const plan = payer.kind === "workspace_gas_tank"
+      ? await buildSponsoredWithdrawPlan({
+          token,
+          mint,
+          tokenAccount,
+          amount: amountBaseUnits,
+          decimals,
+          elgamalKeypair,
+          aesKey: aeKey,
+          rpc,
+          owner,
+          gasTank: address(payer.feePayerAddress)
+        })
+      : await getConfidentialWithdrawInstructionPlan({
+          token,
+          mint,
+          tokenAccount,
+          authority: createNoopSigner(owner),
+          amount: amountBaseUnits,
+          decimals,
+          elgamalKeypair,
+          aesKey: aeKey,
+          payer: createNoopSigner(owner),
+          rpc
+        });
+    const signatures = await executePlan(wallet, plan, cashOutSponsorship(payer));
     const transactionSignature = signatures.at(-1);
     if (!transactionSignature) {
       throw new Error("The confidential withdrawal did not return a transaction signature.");
@@ -758,14 +807,16 @@ export async function verifyWrappedUsdcUnwrapCompatibility(
   wrappedMintAddress: string,
   unwrappedMintAddress: string,
   tokenWrapProgramAddress: string,
-  amountBaseUnits: bigint
+  amountBaseUnits: bigint,
+  payer: CashOutPayer
 ): Promise<void> {
   await verifyWrappedUsdcUnwrapPlan(
     wallet,
     wrappedMintAddress,
     unwrappedMintAddress,
     tokenWrapProgramAddress,
-    amountBaseUnits
+    amountBaseUnits,
+    payer
   );
 }
 
@@ -774,7 +825,8 @@ async function verifyWrappedUsdcUnwrapPlan(
   wrappedMintAddress: string,
   unwrappedMintAddress: string,
   tokenWrapProgramAddress: string,
-  amountBaseUnits: bigint
+  amountBaseUnits: bigint,
+  payer: CashOutPayer
 ): Promise<WrappedUsdcUnwrapPreflight> {
   const rpc = createSolanaRpc(browserSolanaRpcUrl());
   const owner = address(wallet.account.address);
@@ -950,7 +1002,9 @@ async function verifyWrappedUsdcUnwrapPlan(
   }
 
   // A successful simulation of this exact SDK-generated plan is the on-chain ABI gate for the deployed fork.
-  await executePlan(wallet, built.plan, undefined, { only: true });
+  // It runs with the fee payer the real transaction will have: a contributor who is sponsored
+  // may hold no SOL at all, and a simulation that charged their wallet would fail for them.
+  await executePlan(wallet, built.plan, cashOutSponsorship(payer), { only: true });
   return {
     plan: built.plan,
     sourceTokenAccount: built.sourceTokenAccount,
@@ -966,7 +1020,8 @@ export async function unwrapWrappedUsdcToCircleUsdc(
   wrappedMintAddress: string,
   unwrappedMintAddress: string,
   tokenWrapProgramAddress: string,
-  amountBaseUnits: bigint
+  amountBaseUnits: bigint,
+  payer: CashOutPayer
 ): Promise<{ signature: string; recipientTokenAccount: string }> {
   const rpc = createSolanaRpc(browserSolanaRpcUrl());
   const preflight = await verifyWrappedUsdcUnwrapPlan(
@@ -974,13 +1029,14 @@ export async function unwrapWrappedUsdcToCircleUsdc(
     wrappedMintAddress,
     unwrappedMintAddress,
     tokenWrapProgramAddress,
-    amountBaseUnits
+    amountBaseUnits,
+    payer
   );
 
   const signatures = await executePlan(
     wallet,
     preflight.plan,
-    undefined,
+    cashOutSponsorship(payer),
     { only: false }
   );
   const transactionSignature = signatures.at(-1);

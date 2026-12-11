@@ -5,14 +5,42 @@ import { clearSessionCookie, getSessionState } from "../../../../../../../../../
 import { assertSameOrigin, RequestSecurityError } from "../../../../../../../../../../server/security";
 import { logServerFailure, logServerRejection } from "../../../../../../../../../../server/server-error-log";
 import { PayrollConfidentialSettlementError, settleContributorPayrollAllocation } from "../../../../../../../../../../server/solana/payroll-confidential-settlement";
+import { ArchiveSponsorBudgetError, readArchiveBudgetRemaining } from "../../../../../../../../../../server/archive-sponsor-budget";
+import { notifyArchiveObligationNeedsRenewal } from "../../../../../../../../../../server/archive-obligation-notice";
+import {
+  ARCHIVE_ALLOCATION_PREFLIGHT_LAMPORTS,
+  authorizeSponsoredAllocationOperation
+} from "../../../../../../../../../../server/sponsored-allocation-policy";
+import { CONTRIBUTOR_NEUTRAL_SPONSORSHIP_UNAVAILABLE } from "../../../../../../../../../../server/workspace-operation-policy";
 
 type RouteContext = { params: Promise<{ workspaceId: string; runId: string; allocationId: string }> };
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+/**
+ * Settlement codes that only say the company cannot sponsor the claim right now:
+ * Gas Tank state, subscription state and the Archive budget are administration
+ * information, so a contributor gets the one neutral answer for all of them.
+ */
+const NEUTRAL_SETTLEMENT_CODES = new Set([
+  "gas_tank_insufficient_balance",
+  "gas_tank_not_initialized",
+  "gas_tank_daily_sponsorship_limit"
+]);
+
+function sponsorshipUnavailable(): NextResponse {
+  return NextResponse.json(
+    { error: CONTRIBUTOR_NEUTRAL_SPONSORSHIP_UNAVAILABLE },
+    { status: 409, headers: { "Cache-Control": "no-store" } }
+  );
+}
+
 export async function POST(request: Request, { params }: RouteContext) {
+  let workspaceIdForNotice: string | null = null;
   try {
     assertSameOrigin(request);
     const { workspaceId, runId, allocationId } = await params;
+    workspaceIdForNotice = workspaceId;
     const session = await getSessionState();
     if (session.status !== "authenticated") {
       await clearSessionCookie();
@@ -30,6 +58,35 @@ export async function POST(request: Request, { params }: RouteContext) {
     if (!allocation || allocation.contributorId !== contributor.id || allocation.contributorWalletAddress !== wallet) {
       return NextResponse.json({ error: "payroll_allocation_not_found" }, { status: 404 });
     }
+    // Claim settlement is one of the four sponsored families. Active workspaces
+    // sponsor it; a Read-Only Archive sponsors it only for the named beneficiary
+    // of a qualifying pre-expiry allocation, from the frozen Archive budget. A
+    // claim that already settled is only reported back: nothing is sponsored.
+    if (allocation.status !== "claimed") {
+      const authorization = await authorizeSponsoredAllocationOperation(db, {
+        workspaceId,
+        role: "contributor",
+        operation: "payroll_claim_settlement",
+        runId,
+        allocationId,
+        beneficiary: { contributorId: contributor.id, walletAddress: wallet }
+      });
+      if (!authorization.decision.allowed) {
+        // Missing or unreconciled evidence fails closed too; the obligation stays
+        // unresolved and the contributor only learns that sponsorship is unavailable.
+        logServerRejection("payroll_claim_sponsorship_refused", authorization.decision.code, 409, {
+          workspaceId, runId, allocationId
+        });
+        return sponsorshipUnavailable();
+      }
+      if (authorization.entitlement === "archive") {
+        const remaining = await readArchiveBudgetRemaining(db, workspaceId);
+        if (remaining === null || remaining < ARCHIVE_ALLOCATION_PREFLIGHT_LAMPORTS) {
+          await notifyArchiveObligationNeedsRenewal(db, { workspaceId });
+          return sponsorshipUnavailable();
+        }
+      }
+    }
     let result: Awaited<ReturnType<typeof settleContributorPayrollAllocation>>;
     try {
       result = await settleContributorPayrollAllocation(db, {
@@ -37,8 +94,13 @@ export async function POST(request: Request, { params }: RouteContext) {
         contributorAddress: wallet, contributorUserId: session.session.userId
       });
     } catch (error) {
-      const errorCode = error instanceof PayrollConfidentialSettlementError
-        ? error.code : "settlement_unavailable";
+      // Gas Tank and Archive-budget refusals are recorded under the one neutral
+      // code: this ledger entry is read by Finance and Auditor members, who must
+      // not learn Gas Tank balance, funding or Archive state from it.
+      const errorCode = error instanceof ArchiveSponsorBudgetError ||
+        (error instanceof PayrollConfidentialSettlementError && NEUTRAL_SETTLEMENT_CODES.has(error.code))
+        ? CONTRIBUTOR_NEUTRAL_SPONSORSHIP_UNAVAILABLE
+        : error instanceof PayrollConfidentialSettlementError ? error.code : "settlement_unavailable";
       const outcome = await recordWorkspaceNonFinancialOutcome(db, {
         workspaceId,
         idempotencyKey: `payroll-settlement-failure:${allocationId}:${errorCode}`,
@@ -98,6 +160,21 @@ export async function POST(request: Request, { params }: RouteContext) {
     }, { headers });
   } catch (error) {
     if (error instanceof RequestSecurityError) return NextResponse.json({ error: "request_not_allowed" }, { status: 403 });
+    if (error instanceof ArchiveSponsorBudgetError) {
+      // The frozen Archive budget cannot sponsor this qualifying claim. It stays
+      // unresolved and nothing else pays: the administrator is told that renewal
+      // is needed, and the contributor only learns that sponsorship is unavailable.
+      if (workspaceIdForNotice &&
+          (error.code === "archive_budget_exhausted" || error.code === "archive_budget_unavailable")) {
+        await notifyArchiveObligationNeedsRenewal(getDatabase(), { workspaceId: workspaceIdForNotice });
+      }
+      logServerRejection("payroll_claim_archive_budget_refused", error.code, 409);
+      return sponsorshipUnavailable();
+    }
+    if (error instanceof PayrollConfidentialSettlementError && NEUTRAL_SETTLEMENT_CODES.has(error.code)) {
+      logServerRejection("payroll_confidential_settlement_rejected", error.code, error.statusCode);
+      return sponsorshipUnavailable();
+    }
     if (error instanceof PayrollConfidentialSettlementError) {
       logServerRejection("payroll_confidential_settlement_rejected", error.code, error.statusCode);
       return NextResponse.json({ error: error.code }, { status: error.statusCode, headers: { "Cache-Control": "no-store" } });
