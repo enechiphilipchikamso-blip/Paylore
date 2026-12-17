@@ -3,6 +3,7 @@ import { CONTRIBUTOR_SPONSORSHIP_UNAVAILABLE_MESSAGE } from "./gas-tank-error-me
 import {
   describeSponsoredFlowError,
   isSponsorshipUnavailable,
+  newSponsoredOperationKey,
   requestSponsorshipPolicy,
   SponsoredRelayError,
   submitSponsoredTransaction
@@ -183,6 +184,27 @@ describe("submitSponsoredTransaction", () => {
     }
   });
 
+  it("sends the cash-out plan key with every request of the plan, and only when there is one", async () => {
+    const withKey = fetchSequence(
+      json(200, { signature: SIGNATURE, status: "submitted" }),
+      json(200, { signature: SIGNATURE, status: "finalized" })
+    );
+    await submitSponsoredTransaction({
+      relayUrl,
+      transactionBase64: "AAAA",
+      operationKey: "plan-key-0123456789abcdef",
+      waitForFinality: vi.fn(async () => undefined),
+      fetchImpl: withKey
+    });
+    expect(withKey).toHaveBeenCalledTimes(2);
+    for (const call of withKey.mock.calls) {
+      expect(JSON.parse(String((call[1] as RequestInit).body))).toEqual({
+        transactionBase64: "AAAA",
+        operationKey: "plan-key-0123456789abcdef"
+      });
+    }
+  });
+
   it("accepts a replay that the relay first answers as still pending", async () => {
     const fetchImpl = fetchSequence(
       json(202, { signature: SIGNATURE, status: "pending", error: "sponsored_relay_pending" }),
@@ -302,6 +324,31 @@ describe("submitSponsoredTransaction", () => {
     const waitForFinality = vi.fn(async (_signature: string): Promise<void> => { throw failure; });
     await expect(submit(fetchImpl, waitForFinality).result).rejects.toBe(failure);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("newSponsoredOperationKey", () => {
+  it("is 48 hex characters from the secure random source, and different every time", () => {
+    const keys = new Set<string>();
+    for (let index = 0; index < 50; index += 1) {
+      const key = newSponsoredOperationKey();
+      expect(key).toMatch(/^[0-9a-f]{48}$/);
+      keys.add(key);
+    }
+    expect(keys.size).toBe(50);
+  });
+
+  it("fits the relay's accepted key format", () => {
+    expect(newSponsoredOperationKey()).toMatch(/^[A-Za-z0-9_-]{16,80}$/);
+  });
+
+  it("asks the injected source for 24 random bytes", () => {
+    const getRandomValues = vi.fn(<T extends ArrayBufferView | null>(array: T): T => {
+      (array as unknown as Uint8Array).fill(0xab);
+      return array;
+    });
+    expect(newSponsoredOperationKey({ getRandomValues } as Pick<Crypto, "getRandomValues">)).toBe("ab".repeat(24));
+    expect(getRandomValues).toHaveBeenCalledTimes(1);
   });
 });
 

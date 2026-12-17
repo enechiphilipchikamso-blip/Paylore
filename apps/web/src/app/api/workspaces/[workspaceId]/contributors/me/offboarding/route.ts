@@ -6,7 +6,6 @@ import {
   findWorkspaceContributorByWallet,
   getContributorConfidentialAccount,
   getWorkspaceForUser,
-  getWorkspaceGasTank,
   hasOpenContributorPayrollAllocations
 } from "@paylore/database";
 import { getDatabase } from "../../../../../../../server/db";
@@ -14,9 +13,9 @@ import { clearSessionCookie, getSessionState } from "../../../../../../../server
 import { assertSameOrigin, RequestSecurityError } from "../../../../../../../server/security";
 import { loadPayloreConfig } from "../../../../../../../server/config";
 import {
-  ConfidentialAccountVerificationError,
-  verifyConfidentialAccountClose
-} from "../../../../../../../server/solana/confidential-account-verification";
+  resolveContributorAccountClose,
+  type ContributorAccountCloseResolution
+} from "../../../../../../../server/contributor-account-close";
 import { logServerFailure } from "../../../../../../../server/server-error-log";
 
 const preflightSchema = z.object({ action: z.literal("preflight") }).strict();
@@ -27,6 +26,35 @@ const leaveSchema = z.object({
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+/**
+ * The response for an account whose close could not be settled. `null` means the close is
+ * settled (or not needed) and the request may go on. A close that cannot be verified yet, or whose
+ * evidence conflicts with the record, never completes offboarding.
+ */
+function unsettledCloseResponse(resolution: ContributorAccountCloseResolution): NextResponse | null {
+  if (resolution.status === "reconciliation_required") {
+    return NextResponse.json(
+      { error: "confidential_account_close_reconciliation_pending" },
+      { status: 409 }
+    );
+  }
+  if (resolution.status === "manual_review") {
+    return NextResponse.json(
+      {
+        error: resolution.reason === "stored_account_mismatch"
+          ? "confidential_account_close_mismatch"
+          : "confidential_account_close_manual_review"
+      },
+      { status: 409 }
+    );
+  }
+  if (resolution.status === "unavailable") {
+    // Nothing was learned about the account, so nothing is recorded and the request can be retried.
+    return NextResponse.json({ error: "contributor_offboarding_failed" }, { status: 503 });
+  }
+  return null;
+}
 
 export async function POST(
   request: Request,
@@ -108,9 +136,21 @@ export async function POST(
       if (account?.status === "ready" && account.ownerWalletAddress !== session.session.walletAddress) {
         return NextResponse.json({ error: "confidential_account_owner_mismatch" }, { status: 409 });
       }
+      // The recorded state can be stale: the account may already have been closed on-chain (for
+      // example by the contributor's own wallet). Ask the chain before demanding a sponsored close.
+      const resolution = await resolveContributorAccountClose(db, {
+        workspaceId,
+        contributorId: contributor.id,
+        walletAddress: session.session.walletAddress,
+        mintAddress: loadPayloreConfig().PAYLORE_WRAPPED_USDC_MINT ?? null,
+        account
+      });
+      const unsettled = unsettledCloseResponse(resolution);
+      if (unsettled) return unsettled;
       return NextResponse.json({
         status: "eligible_to_leave",
-        requiresConfidentialAccountClose: account?.status === "ready"
+        requiresConfidentialAccountClose: resolution.status === "open",
+        confidentialAccountCloseVerified: resolution.status === "closed_verified"
       }, { headers: { "Cache-Control": "no-store" } });
     }
     if (!parsed.success) {
@@ -135,42 +175,43 @@ export async function POST(
       contributor.id
     );
     let closeTransactionSignature: string | null = null;
-    if (account?.status === "ready") {
-      if (!parsed.data.closeTransactionSignature) {
-        return NextResponse.json(
-          { error: "confidential_account_close_required" },
-          { status: 409 }
-        );
-      }
-      const mint = loadPayloreConfig().PAYLORE_WRAPPED_USDC_MINT;
-      if (!mint) {
-        return NextResponse.json(
-          { error: "confidential_mint_unavailable" },
-          { status: 503 }
-        );
-      }
-      // Eligible CloseAccount is paid for by the workspace Gas Tank and never by the
-      // contributor's own SOL, so only a close that the Gas Tank paid for is accepted.
-      const gasTank = await getWorkspaceGasTank(db, workspaceId);
-      if (!gasTank) {
-        return NextResponse.json(
-          { error: "confidential_account_close_not_sponsored" },
-          { status: 409 }
-        );
-      }
-      const closedToken = await verifyConfidentialAccountClose({
-        signature: parsed.data.closeTransactionSignature,
+    const mint = loadPayloreConfig().PAYLORE_WRAPPED_USDC_MINT ?? null;
+    if (account?.status === "ready" && !mint) {
+      return NextResponse.json(
+        { error: "confidential_mint_unavailable" },
+        { status: 503 }
+      );
+    }
+    if (account?.status === "ready" || account?.status === "closed") {
+      // Eligible CloseAccount is paid for by the workspace Gas Tank and never by the contributor's
+      // own SOL, but a close that is already final on-chain is history whoever paid for it. The
+      // chain decides: an open account needs the sponsored close, a verified close is accepted
+      // and recorded, and anything unverified or contradictory leaves the contributor in place.
+      const resolution = await resolveContributorAccountClose(db, {
+        workspaceId,
+        contributorId: contributor.id,
         walletAddress: session.session.walletAddress,
         mintAddress: mint,
-        requiredFeePayerAddress: gasTank.address
+        account,
+        hintSignature: parsed.data.closeTransactionSignature
       });
-      if (closedToken !== account.tokenAccountAddress) {
+      const unsettled = unsettledCloseResponse(resolution);
+      if (unsettled) return unsettled;
+      if (resolution.status === "open") {
         return NextResponse.json(
-          { error: "confidential_account_close_mismatch" },
+          {
+            // Without a signature the close has not been done. With one, the chain does not show
+            // it as final yet, so the same leave confirmation can be retried.
+            error: parsed.data.closeTransactionSignature
+              ? "confidential_account_close_not_final"
+              : "confidential_account_close_required"
+          },
           { status: 409 }
         );
       }
-      closeTransactionSignature = parsed.data.closeTransactionSignature;
+      if (resolution.status === "closed_verified") {
+        closeTransactionSignature = resolution.closeTransactionSignature;
+      }
     } else if (parsed.data.closeTransactionSignature) {
       return NextResponse.json(
         { error: "confidential_account_close_mismatch" },
@@ -218,9 +259,6 @@ export async function POST(
       { headers: { "Cache-Control": "no-store" } }
     );
   } catch (error) {
-    if (error instanceof ConfidentialAccountVerificationError) {
-      return NextResponse.json({ error: error.code }, { status: 409 });
-    }
     if (error instanceof RequestSecurityError) {
       return NextResponse.json({ error: "request_not_allowed" }, { status: 403 });
     }

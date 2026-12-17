@@ -3,7 +3,8 @@ import { z } from "zod";
 import {
   getWorkspaceDeletionState,
   getWorkspaceForUser,
-  listGasTankUnsolicitedInbound
+  listGasTankUnsolicitedInbound,
+  listUnresolvedGasTankCashOutOperations
 } from "@paylore/database";
 import { clearSessionCookie, getSessionState } from "../../../../../server/session";
 import { assertSameOrigin, RequestSecurityError } from "../../../../../server/security";
@@ -25,6 +26,7 @@ import {
   WorkspaceArchiveOperationDeniedError
 } from "../../../../../server/workspace-entitlement";
 import { readArchiveBudgetOverview } from "../../../../../server/archive-sponsor-budget";
+import { toUnresolvedCashOutView } from "../../../../../components/workspace/gas-tank-cash-out-cleanup-view";
 
 const fundingLamports = z
   .string()
@@ -113,9 +115,11 @@ export async function GET(
       workspaceId
     );
     const archive = view.entitlement === "archive";
-    const [archiveBudget, unsolicitedInbound] = await Promise.all([
+    const [archiveBudget, unsolicitedInbound, unresolvedCashOuts] = await Promise.all([
       archive ? readArchiveBudgetOverview(access.db, workspaceId) : Promise.resolve({ state: "not_archive" as const }),
-      listGasTankUnsolicitedInbound(access.db, workspaceId)
+      listGasTankUnsolicitedInbound(access.db, workspaceId),
+      // Status only: a completed cash-out with unfinished cleanup is reported as such, no keys or signatures.
+      listUnresolvedGasTankCashOutOperations(access.db, workspaceId)
     ]);
     return NextResponse.json({
       gasTank: gasTank
@@ -135,7 +139,8 @@ export async function GET(
         lamports: entry.lamports,
         source: entry.source,
         recordedAt: entry.recordedAt
-      }))
+      })),
+      unresolvedCashOuts: unresolvedCashOuts.map(toUnresolvedCashOutView)
     });
   } catch (error) {
     logServerFailure("gas_tank_snapshot_failed", error);

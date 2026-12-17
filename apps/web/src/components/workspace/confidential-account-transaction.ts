@@ -6,6 +6,8 @@ import {
 } from "../../server/sponsored-authorization-memos";
 import {
   confidentialAccountCloseSponsorshipUrl,
+  ownWalletCanAffordAccountCreation,
+  planUnwrapAccountFunding,
   type CashOutPayer
 } from "./cash-out-fee-payer";
 import { createSponsoredBaseMessage } from "./sponsored-transaction-planner";
@@ -14,7 +16,11 @@ import {
   buildSponsoredEmptyAccountPlan,
   buildSponsoredWithdrawPlan
 } from "./sponsored-contributor-plans";
-import { requestSponsorshipPolicy, submitSponsoredTransaction } from "./sponsored-relay-client";
+import {
+  newSponsoredOperationKey,
+  requestSponsorshipPolicy,
+  submitSponsoredTransaction
+} from "./sponsored-relay-client";
 import {
   getCreateConfidentialTransferAccountInstructionPlan,
   fetchConfidentialTransferBalance,
@@ -132,6 +138,11 @@ type SponsorshipOptions = {
    * its own memo only to the transactions in which the contributor signs nothing.
    */
   authorizationMemo?: string;
+  /**
+   * Cash-out only: one key for every transaction of this plan. The server binds the proof
+   * accounts the Gas Tank funds, and the withdrawal, to the operation this key names.
+   */
+  operationKey?: string;
 };
 
 /** The relay options for a cash-out paid by the Gas Tank; nothing for the contributor's own wallet. */
@@ -140,7 +151,8 @@ function cashOutSponsorship(payer: CashOutPayer): SponsorshipOptions | undefined
     ? {
         feePayerAddress: payer.feePayerAddress,
         relayUrl: payer.relayUrl,
-        authorizationMemo: CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO
+        authorizationMemo: CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO,
+        operationKey: newSponsoredOperationKey()
       }
     : undefined;
 }
@@ -248,6 +260,7 @@ async function executePlan(
         const finalizedSignature = await submitSponsoredTransaction({
           relayUrl: sponsorship.relayUrl,
           transactionBase64,
+          ...(sponsorship.operationKey ? { operationKey: sponsorship.operationKey } : {}),
           waitForFinality: (encoded) => waitForFinality(rpc, signature(encoded))
         });
         signatures.push(finalizedSignature);
@@ -657,13 +670,28 @@ async function readFinalizedTokenAccountBalance(
   return BigInt(result.value.amount);
 }
 
-type WrappedUsdcUnwrapPreflight = {
+/** A classic SPL Token account, which is what the contributor's Circle-USDC token account is. */
+const CLASSIC_TOKEN_ACCOUNT_SPACE_BYTES = 165n;
+/** Who pays the one-time rent for creating the Circle-USDC token account, when it has to be created. */
+export type UnwrapAccountRentPayer = CashOutPayer["kind"];
+
+/** What a checked unwrap plan will charge for the contributor's Circle-USDC token account. */
+export type UnwrapAccountRentSummary = Pick<
+  WrappedUsdcUnwrapPreflight,
+  "createsDestinationAccount" | "destinationAccountRentPayer"
+>;
+
+export type WrappedUsdcUnwrapPreflight = {
   plan: InstructionPlan;
   sourceTokenAccount: string;
   destinationTokenAccount: string;
   unwrappedEscrow: string;
   sourceBalanceBefore: bigint;
   destinationBalanceBefore: bigint;
+  /** `true` when the Circle-USDC token account does not exist yet and this plan creates it. */
+  createsDestinationAccount: boolean;
+  /** Who funds that creation (the same payer as the network fee), or `null` when none is created. */
+  destinationAccountRentPayer: UnwrapAccountRentPayer | null;
 };
 
 
@@ -809,8 +837,8 @@ export async function verifyWrappedUsdcUnwrapCompatibility(
   tokenWrapProgramAddress: string,
   amountBaseUnits: bigint,
   payer: CashOutPayer
-): Promise<void> {
-  await verifyWrappedUsdcUnwrapPlan(
+): Promise<UnwrapAccountRentSummary> {
+  const preflight = await verifyWrappedUsdcUnwrapPlan(
     wallet,
     wrappedMintAddress,
     unwrappedMintAddress,
@@ -818,6 +846,10 @@ export async function verifyWrappedUsdcUnwrapCompatibility(
     amountBaseUnits,
     payer
   );
+  return {
+    createsDestinationAccount: preflight.createsDestinationAccount,
+    destinationAccountRentPayer: preflight.destinationAccountRentPayer
+  };
 }
 
 async function verifyWrappedUsdcUnwrapPlan(
@@ -860,12 +892,29 @@ async function verifyWrappedUsdcUnwrapPlan(
     );
   }
 
+  // Whether the contributor's Circle-USDC token account exists decides the shape of the plan, so
+  // it is read first. A missing account is created by the same payer as the network fee: the Gas
+  // Tank in a sponsored cash-out, the contributor's own wallet otherwise. Never one of each.
+  const [expectedDestinationTokenAccount] = await findAssociatedTokenPda({
+    owner,
+    mint: unwrappedMint,
+    tokenProgram: TOKEN_PROGRAM_ADDRESS
+  });
+  const destinationInfo = await fetchEncodedAccount(rpc, expectedDestinationTokenAccount);
+  const funding = planUnwrapAccountFunding({
+    payer,
+    ownerAddress: owner,
+    destinationExists: destinationInfo.exists
+  });
+  const createsDestinationAccount = funding.createDestinationAccount;
   const built = await buildWrappedUsdcUnwrapPlan({
     ownerAddress: owner,
     wrappedMintAddress,
     unwrappedMintAddress,
     tokenWrapProgramAddress,
-    amount: amountBaseUnits
+    amount: amountBaseUnits,
+    createDestinationAccount: createsDestinationAccount,
+    destinationAccountFunderAddress: funding.funderAddress
   });
   const [wrappedSupply, unwrappedSupply] = await Promise.all([
     rpc.getTokenSupply(wrappedMint, { commitment: "finalized" }).send(),
@@ -892,11 +941,6 @@ async function verifyWrappedUsdcUnwrapPlan(
     owner,
     mint: wrappedMint,
     tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
-  });
-  const [expectedDestinationTokenAccount] = await findAssociatedTokenPda({
-    owner,
-    mint: unwrappedMint,
-    tokenProgram: TOKEN_PROGRAM_ADDRESS
   });
   if (built.sourceTokenAccount !== expectedSourceTokenAccount) {
     throw new Error(
@@ -970,10 +1014,6 @@ async function verifyWrappedUsdcUnwrapPlan(
     );
   }
 
-  const destinationInfo = await fetchEncodedAccount(
-    rpc,
-    address(built.destinationTokenAccount)
-  );
   let destinationBalanceBefore = 0n;
   if (destinationInfo.exists) {
     if (destinationInfo.programAddress !== TOKEN_PROGRAM_ADDRESS) {
@@ -1001,6 +1041,23 @@ async function verifyWrappedUsdcUnwrapPlan(
     );
   }
 
+  // Paying with the contributor's own wallet means it pays the one-time rent as well as the fee.
+  // Say so plainly when it cannot, instead of letting the simulation fail with a generic message.
+  if (payer.kind === "contributor_wallet" && createsDestinationAccount) {
+    const [walletBalance, accountRent] = await Promise.all([
+      rpc.getBalance(owner, { commitment: "confirmed" }).send(),
+      rpc.getMinimumBalanceForRentExemption(CLASSIC_TOKEN_ACCOUNT_SPACE_BYTES).send()
+    ]);
+    if (!ownWalletCanAffordAccountCreation({
+      walletLamports: walletBalance.value,
+      accountRentLamports: accountRent
+    })) {
+      throw new Error(
+        "Your connected wallet does not have enough SOL to pay the network fee and the one-time rent for your Circle USDC token account. No transaction was submitted."
+      );
+    }
+  }
+
   // A successful simulation of this exact SDK-generated plan is the on-chain ABI gate for the deployed fork.
   // It runs with the fee payer the real transaction will have: a contributor who is sponsored
   // may hold no SOL at all, and a simulation that charged their wallet would fail for them.
@@ -1011,7 +1068,9 @@ async function verifyWrappedUsdcUnwrapPlan(
     destinationTokenAccount: built.destinationTokenAccount,
     unwrappedEscrow: built.unwrappedEscrow,
     sourceBalanceBefore,
-    destinationBalanceBefore
+    destinationBalanceBefore,
+    createsDestinationAccount,
+    destinationAccountRentPayer: funding.rentPayer
   };
 }
 
@@ -1022,7 +1081,10 @@ export async function unwrapWrappedUsdcToCircleUsdc(
   tokenWrapProgramAddress: string,
   amountBaseUnits: bigint,
   payer: CashOutPayer
-): Promise<{ signature: string; recipientTokenAccount: string }> {
+): Promise<{
+  signature: string;
+  recipientTokenAccount: string;
+} & UnwrapAccountRentSummary> {
   const rpc = createSolanaRpc(browserSolanaRpcUrl());
   const preflight = await verifyWrappedUsdcUnwrapPlan(
     wallet,
@@ -1104,6 +1166,8 @@ export async function unwrapWrappedUsdcToCircleUsdc(
 
   return {
     signature: transactionSignature,
-    recipientTokenAccount: preflight.destinationTokenAccount
+    recipientTokenAccount: preflight.destinationTokenAccount,
+    createsDestinationAccount: preflight.createsDestinationAccount,
+    destinationAccountRentPayer: preflight.destinationAccountRentPayer
   };
 }

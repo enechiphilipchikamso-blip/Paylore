@@ -194,6 +194,88 @@ describe("wrapped-USDC unwrap transaction", () => {
     expect(result.expectedWrappedMintAddress).toBe(wrappedUsdc);
   });
 
+  describe("the contributor's Circle-USDC token account", () => {
+    const gasTank = reserve;
+    type Step = { instruction: { programAddress: string; accounts: Array<{ address: string; role: number }> } };
+    const steps = (plan: unknown) => (plan as { plans: Step[] }).plans;
+    const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+    const WRITABLE_SIGNER = 3;
+
+    it("is funded by the owner by default, as before", async () => {
+      const result = await buildWrappedUsdcUnwrapPlan({
+        ownerAddress: contributor,
+        wrappedMintAddress: wrappedUsdc,
+        unwrappedMintAddress: circleDevnetUsdc,
+        tokenWrapProgramAddress: tokenWrapProgram,
+        amount: 1n
+      });
+      const creation = steps(result.plan)[0]!.instruction;
+      expect(creation.programAddress).toBe(ATA_PROGRAM);
+      expect(creation.accounts[0]).toMatchObject({ address: contributor, role: WRITABLE_SIGNER });
+      expect(result.destinationAccountFunderAddress).toBe(contributor);
+    });
+
+    it("is funded by the Gas Tank in a sponsored cash-out, and only the funder changes", async () => {
+      const [destination] = await findAssociatedTokenPda({
+        owner: address(contributor),
+        mint: address(circleDevnetUsdc),
+        tokenProgram: TOKEN_PROGRAM_ADDRESS
+      });
+      const result = await buildWrappedUsdcUnwrapPlan({
+        ownerAddress: contributor,
+        wrappedMintAddress: wrappedUsdc,
+        unwrappedMintAddress: circleDevnetUsdc,
+        tokenWrapProgramAddress: tokenWrapProgram,
+        amount: 1n,
+        destinationAccountFunderAddress: gasTank
+      });
+      const [creation, unwrap] = steps(result.plan).map((step) => step.instruction);
+      expect(creation!.programAddress).toBe(ATA_PROGRAM);
+      // [funder, account, owner, mint, system program, token program]
+      expect(creation!.accounts.map(({ address: value }) => value)).toEqual([
+        gasTank, destination, contributor, circleDevnetUsdc, "11111111111111111111111111111111", TOKEN_PROGRAM_ADDRESS
+      ]);
+      expect(creation!.accounts[0]!.role).toBe(WRITABLE_SIGNER);
+      expect(result.destinationAccountFunderAddress).toBe(gasTank);
+      // The unwrap itself still debits and credits the contributor's own accounts only.
+      expect(unwrap!.programAddress).toBe(tokenWrapProgram);
+      expect(unwrap!.accounts.map(({ address: value }) => value)).not.toContain(gasTank);
+    });
+
+    it("is not created when it exists: the plan is the unwrap alone and nobody is a funder", async () => {
+      const result = await buildWrappedUsdcUnwrapPlan({
+        ownerAddress: contributor,
+        wrappedMintAddress: wrappedUsdc,
+        unwrappedMintAddress: circleDevnetUsdc,
+        tokenWrapProgramAddress: tokenWrapProgram,
+        amount: 1n,
+        createDestinationAccount: false,
+        destinationAccountFunderAddress: gasTank
+      });
+      const plan = result.plan as unknown as { kind: string; divisible: boolean };
+      expect(plan).toMatchObject({ kind: "sequential", divisible: false });
+      expect(steps(result.plan).map((step) => step.instruction.programAddress)).toEqual([tokenWrapProgram]);
+      expect(result.destinationAccountFunderAddress).toBeNull();
+      const [destination] = await findAssociatedTokenPda({
+        owner: address(contributor),
+        mint: address(circleDevnetUsdc),
+        tokenProgram: TOKEN_PROGRAM_ADDRESS
+      });
+      expect(result.destinationTokenAccount).toBe(destination);
+    });
+
+    it("rejects a funder that is not an address", async () => {
+      await expect(buildWrappedUsdcUnwrapPlan({
+        ownerAddress: contributor,
+        wrappedMintAddress: wrappedUsdc,
+        unwrappedMintAddress: circleDevnetUsdc,
+        tokenWrapProgramAddress: tokenWrapProgram,
+        amount: 1n,
+        destinationAccountFunderAddress: "not an address"
+      })).rejects.toThrow();
+    });
+  });
+
   it("rejects a wrapped mint that does not derive from the configured Circle mint", async () => {
     await expect(
       buildWrappedUsdcUnwrapPlan({

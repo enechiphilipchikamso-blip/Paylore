@@ -105,7 +105,6 @@ describe("payroll recovery durable reconciliation", () => {
   const allocation = {
     id: "allocation-a",
     contributorId: "contributor-a",
-    contributorWalletAddress: "wallet-a",
     amountBaseUnits: "1250",
     claimId: "11".repeat(32),
     claimAddress: "claim-a",
@@ -144,13 +143,34 @@ describe("payroll recovery durable reconciliation", () => {
         restoredReserveBaseUnits: "1250"
       })
     }));
+    // The contributor notice is addressed through the allocation's own association and scoped to it.
+    expect(writes).toContainEqual(expect.objectContaining({
+      workspaceId: "workspace-a",
+      recipientKey: "contributor-user",
+      contributorId: "contributor-a",
+      allocationId: "allocation-a",
+      audience: "contributor_self",
+      eventKey: "payroll-recovery:allocation-a",
+      category: "Recovery & Offboarding",
+      title: "Unclaimed payroll restored to the reserve"
+    }));
+    // The finance notice is about the allocation and addressed by role.
     expect(writes.some((value) => Array.isArray(value) &&
       value.some((item) => item.eventKey === "payroll-recovery:allocation-a" &&
-        item.category === "Recovery & Offboarding" &&
-        item.title === "Unclaimed payroll restored to the reserve"))).toBe(true);
-    expect(writes.some((value) => Array.isArray(value) &&
-      value.some((item) => item.eventKey === "payroll-recovery:allocation-a" &&
+        item.recipientKey === "finance-user" && item.allocationId === "allocation-a" &&
         item.title === "Confidential payroll recovery finalized"))).toBe(true);
+  });
+
+  it("recovers without a contributor notice when nobody holds the allocation's association", async () => {
+    const [allocationRows, escrowRows, ledgerRows, , financeRows] = selects();
+    const db = fakeDatabase([allocationRows!, escrowRows!, ledgerRows!, [], financeRows!]);
+    await expect(recordPayrollRecovery(db.db, common)).resolves.toEqual({ status: "recovered" });
+    const writes = db.mutations.filter((item) => item.method === "insert").map((item) => item.value)
+      .flatMap((value) => Array.isArray(value) ? value : [value]);
+    expect(writes.map((value) => (value as { audience?: string }).audience)).not.toContain("contributor_self");
+    expect(writes).toContainEqual(expect.objectContaining({
+      recipientKey: "finance-user", eventKey: "payroll-recovery:allocation-a"
+    }));
   });
 
   it("does not update the recovery state, ledger, or notifications on an amount mismatch", async () => {

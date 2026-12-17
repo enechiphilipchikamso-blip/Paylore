@@ -50,12 +50,82 @@ function updateBuilder(
   return builder;
 }
 
+function offboardingHarness(linkedUserId: string | null) {
+  const writes: Write[] = [];
+  const rowsByTable = new Map<unknown, unknown[]>([
+    [contributors, [{ id: "contributor-a", displayName: "Ada Example", lifecycle: "active", linkedUserId }]],
+    [payrollAllocations, []],
+    [contributorConfidentialAccounts, []],
+    [workspaceMemberships, [{ userId: "admin-a", role: "organization_admin" }]]
+  ]);
+  const tx = {
+    select: vi.fn(() => selectBuilder(rowsByTable)),
+    update: vi.fn((table: unknown) => updateBuilder(table, [], writes)),
+    delete: vi.fn((table: unknown) => updateBuilder(table, [], writes)),
+    insert: vi.fn((table: unknown) => {
+      const builder: Record<string, any> = {};
+      builder.values = vi.fn((next: unknown) => {
+        writes.push({ table, method: "values", value: next });
+        return builder;
+      });
+      builder.onConflictDoNothing = vi.fn(() => builder);
+      builder.onConflictDoUpdate = vi.fn(() => builder);
+      builder.returning = vi.fn(() => builder);
+      builder.then = (resolve: (result: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+        Promise.resolve([]).then(resolve, reject);
+      return builder;
+    })
+  };
+  const db = {
+    transaction: vi.fn(async (callback: (transaction: typeof tx) => unknown) => callback(tx))
+  } as unknown as Database;
+  return { db, tx, writes };
+}
+
+const departure = {
+  workspaceId: "workspace-a",
+  contributorId: "contributor-a",
+  userId: "contributor-user",
+  walletAddress: "contributor-wallet",
+  closeTransactionSignature: null,
+  now: new Date("2026-10-26T12:00:00.000Z")
+};
+
+describe("contributor departure notice routing", () => {
+  it("never completes or announces a departure for an association linked to a different user", async () => {
+    const harness = offboardingHarness("someone-else");
+    await expect(completeContributorOffboarding(harness.db, departure)).resolves.toBe("not_found");
+    expect(harness.writes).toEqual([]);
+    expect(harness.tx.delete).not.toHaveBeenCalled();
+  });
+
+  it("links an association that was never linked to the user who is leaving, so the notice stays readable", async () => {
+    const harness = offboardingHarness(null);
+    await expect(completeContributorOffboarding(harness.db, departure)).resolves.toBe("completed");
+    expect(harness.writes).toContainEqual(expect.objectContaining({
+      table: contributors,
+      method: "set",
+      value: expect.objectContaining({ lifecycle: "left", userId: "contributor-user" })
+    }));
+  });
+
+  it("keeps the existing link when the linked user is the one leaving", async () => {
+    const harness = offboardingHarness("contributor-user");
+    await expect(completeContributorOffboarding(harness.db, departure)).resolves.toBe("completed");
+    expect(harness.writes).toContainEqual(expect.objectContaining({
+      table: contributors,
+      method: "set",
+      value: expect.objectContaining({ lifecycle: "left", userId: "contributor-user" })
+    }));
+  });
+});
+
 describe("workspace closure notification handoff", () => {
   it("notifies the departing contributor and organization administrators without payroll details", async () => {
     const now = new Date("2026-10-26T12:00:00.000Z");
     const writes: Write[] = [];
     const rowsByTable = new Map<unknown, unknown[]>([
-      [contributors, [{ id: "contributor-a", displayName: "Ada Example", lifecycle: "active" }]],
+      [contributors, [{ id: "contributor-a", displayName: "Ada Example", lifecycle: "active", linkedUserId: "contributor-user" }]],
       [payrollAllocations, []],
       [contributorConfidentialAccounts, []],
       [workspaceMemberships, [{ userId: "admin-a", role: "organization_admin" }]]
@@ -99,6 +169,8 @@ describe("workspace closure notification handoff", () => {
     expect(notifications).toHaveLength(2);
     expect(notifications).toContainEqual(expect.objectContaining({
       recipientKey: "contributor-user",
+      contributorId: "contributor-a",
+      audience: "contributor_self",
       eventKey: "contributor-offboarding-completed:contributor-a",
       title: "You have left the workspace",
       body: "Workspace access has been removed. Your confidential account remains under your control and was not closed by Paylore."

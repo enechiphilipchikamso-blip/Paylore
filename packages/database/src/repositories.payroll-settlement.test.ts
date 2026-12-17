@@ -36,14 +36,14 @@ const common = {
   sourceAvailableBefore: "9000000", sourceAvailableAfter: "8000000", now: new Date("2026-10-24T11:23:00.000Z")
 };
 const pendingAllocation = {
-  id: "allocation-a", amountBaseUnits: "1000000", claimId: "01".repeat(32),
+  id: "allocation-a", contributorId: "contributor-a", amountBaseUnits: "1000000", claimId: "01".repeat(32),
   claimAddress: common.claimAddress, status: "settlement_pending",
   transactionSignature: creationSignature, settlementSignature,
   settlementSourceAvailableBefore: "9000000"
 };
 describe("confidential payroll settlement repository", () => {
   it("posts a ledger entry after the reserve debit equals the allocation", async () => {
-    const db = fakeDatabase([[pendingAllocation], [{ userId: "finance-user" }], []]);
+    const db = fakeDatabase([[pendingAllocation], [{ userId: "contributor-user" }], [{ userId: "finance-user" }], []]);
     await expect(recordVerifiedPayrollClaimSettlement(db.db, common)).resolves.toMatchObject({
       status: "claimed", amountBaseUnits: "1000000", settlementSignature
     });
@@ -56,16 +56,50 @@ describe("confidential payroll settlement repository", () => {
     const notifications = inserts.flatMap((value) => Array.isArray(value) ? value : [value])
       .filter((value): value is Record<string, unknown> => Boolean(value) &&
         typeof value === "object" && "eventKey" in value);
+    // The contributor notice is scoped to the allocation's own association and to the allocation.
     expect(notifications).toContainEqual(expect.objectContaining({
       recipientKey: common.contributorUserId,
+      contributorId: "contributor-a",
+      allocationId: "allocation-a",
+      audience: "contributor_self",
       eventKey: "payroll-settlement:allocation-a",
       title: "Confidential payroll claim settled"
     }));
+    // The finance notice is about the allocation but is addressed by role, never to a contributor.
     expect(notifications).toContainEqual(expect.objectContaining({
       recipientKey: "finance-user",
+      allocationId: "allocation-a",
       eventKey: "payroll-settlement:allocation-a",
       title: "Confidential payroll settlement finalized"
     }));
+    expect(notifications.filter((value) => value.recipientKey === "finance-user" && "contributorId" in value))
+      .toEqual([]);
+  });
+
+  it("settles without a contributor notice when nobody holds the allocation's association", async () => {
+    const db = fakeDatabase([[pendingAllocation], [], [{ userId: "finance-user" }], []]);
+    await expect(recordVerifiedPayrollClaimSettlement(db.db, common)).resolves.toMatchObject({
+      status: "claimed", settlementSignature
+    });
+    const notifications = db.mutations.filter(x => x.method === "insert").map(x => x.value)
+      .flatMap((value) => Array.isArray(value) ? value : [value])
+      .filter((value): value is Record<string, unknown> => Boolean(value) &&
+        typeof value === "object" && "eventKey" in value);
+    expect(notifications.map((value) => value.audience)).not.toContain("contributor_self");
+    expect(notifications).toContainEqual(expect.objectContaining({
+      recipientKey: "finance-user", eventKey: "payroll-settlement:allocation-a"
+    }));
+  });
+
+  it("never notifies a signed-in user who is not the association's linked user", async () => {
+    const db = fakeDatabase([[pendingAllocation], [{ userId: "the-linked-user" }], [{ userId: "finance-user" }], []]);
+    await expect(recordVerifiedPayrollClaimSettlement(db.db, common)).resolves.toMatchObject({ status: "claimed" });
+    const notifications = db.mutations.filter(x => x.method === "insert").map(x => x.value)
+      .flatMap((value) => Array.isArray(value) ? value : [value])
+      .filter((value): value is Record<string, unknown> => Boolean(value) &&
+        typeof value === "object" && "eventKey" in value);
+    expect(notifications.map((value) => value.recipientKey)).not.toContain(common.contributorUserId);
+    expect(notifications.map((value) => value.recipientKey)).not.toContain("the-linked-user");
   });
   it("rejects a balance delta different from the committed amount", async () => {
     const db = fakeDatabase([[pendingAllocation]]);
@@ -143,7 +177,8 @@ describe("confidential payroll settlement repository", () => {
 describe("finalized Claim PDA event reconciliation", () => {
   const claimedAllocation = {
     id: common.allocationId, workspaceId: common.workspaceId, payrollRunId: common.runId,
-    status: "claimed", claimAddress: common.claimAddress, contributorUserId: "contributor-user",
+    contributorId: "contributor-a",
+    status: "claimed", claimAddress: common.claimAddress,
     transactionSignature: common.claimCreationSignature, settlementSignature: common.settlementSignature
   };
   const finalizationInput = {
@@ -157,6 +192,7 @@ describe("finalized Claim PDA event reconciliation", () => {
     const db = fakeDatabase([
       [claimedAllocation],
       [{ status: "finalized", transactionSignature: common.settlementSignature }],
+      [{ userId: "contributor-user" }],
       [{ userId: "finance-user" }]
     ]);
     await expect(recordVerifiedPayrollClaimFinalizationEvent(db.db, finalizationInput))
@@ -179,15 +215,38 @@ describe("finalized Claim PDA event reconciliation", () => {
         typeof value === "object" && "eventKey" in value);
     expect(notifications).toContainEqual(expect.objectContaining({
       recipientKey: "contributor-user",
+      contributorId: "contributor-a",
+      allocationId: "allocation-a",
+      audience: "contributor_self",
       eventKey: "payroll-claim-finalization:allocation-a",
       title: "Payroll claim finalized",
       destination: "/workspace/workspace-a/compensation"
     }));
     expect(notifications).toContainEqual(expect.objectContaining({
       recipientKey: "finance-user",
+      allocationId: "allocation-a",
       eventKey: "payroll-claim-finalization:allocation-a",
       title: "Payroll claim finalization verified",
       destination: "/workspace/workspace-a/ledger"
+    }));
+  });
+
+  it("finalizes without a contributor notice when the allocation's association has no current holder", async () => {
+    const db = fakeDatabase([
+      [claimedAllocation],
+      [{ status: "finalized", transactionSignature: common.settlementSignature }],
+      [],
+      [{ userId: "finance-user" }]
+    ]);
+    await expect(recordVerifiedPayrollClaimFinalizationEvent(db.db, finalizationInput))
+      .resolves.toEqual({ status: "finalized" });
+    const notifications = db.mutations.filter((entry) => entry.method === "insert").map((entry) => entry.value)
+      .flatMap((value) => Array.isArray(value) ? value : [value])
+      .filter((value): value is Record<string, unknown> => Boolean(value) &&
+        typeof value === "object" && "eventKey" in value);
+    expect(notifications.map((value) => value.audience)).not.toContain("contributor_self");
+    expect(notifications).toContainEqual(expect.objectContaining({
+      recipientKey: "finance-user", eventKey: "payroll-claim-finalization:allocation-a"
     }));
   });
 
@@ -204,6 +263,7 @@ describe("finalized Claim PDA event reconciliation", () => {
       [claimedAllocation],
       [{ status: "finalized", transactionSignature: common.settlementSignature }],
       [{ status: "finalized", transactionSignature: finalizationInput.signature }],
+      [{ userId: "contributor-user" }],
       [{ userId: "finance-user" }]
     ], [[]]);
     await expect(recordVerifiedPayrollClaimFinalizationEvent(db.db, finalizationInput))

@@ -733,6 +733,61 @@ async function listOrganizationAdministratorIds(
   return rows.map((row) => row.userId);
 }
 
+/** Who a contributor-addressed notice is for, and which association and allocation it is scoped to. */
+export type ContributorNoticeRecipient = {
+  userId: string;
+  contributorId: string;
+  allocationId: string | null;
+};
+
+/**
+ * The only way a notice addressed to a contributor (payroll claim, settlement, cash-out,
+ * recovery, departure, association cleanup) finds its recipient.
+ *
+ * The recipient is derived from the exact contributor association in exactly this
+ * workspace, and - when the notice is about a payroll allocation - from that allocation's
+ * own association: the association's linked internal user, who must still hold the
+ * Contributor membership of the same workspace. A wallet address is never used to look a
+ * recipient up (it only proves who is signing in), so a wallet that appears in several
+ * workspaces, or that no longer belongs to a member here, can never route a notice into
+ * the wrong workspace, association or allocation. Returns null when nobody currently
+ * holds that association, in which case no contributor notice is created.
+ */
+export async function resolveContributorNoticeRecipient(
+  db: Pick<Database, "select">,
+  input: { workspaceId: string; contributorId: string; allocationId?: string | null }
+): Promise<ContributorNoticeRecipient | null> {
+  const allocationId = input.allocationId ?? null;
+  const rows = await db
+    .select({ userId: workspaceMemberships.userId })
+    .from(contributors)
+    .innerJoin(
+      workspaceMemberships,
+      and(
+        eq(workspaceMemberships.workspaceId, contributors.workspaceId),
+        eq(workspaceMemberships.userId, contributors.userId),
+        eq(workspaceMemberships.role, "contributor")
+      )
+    )
+    .where(and(
+      eq(contributors.id, input.contributorId),
+      eq(contributors.workspaceId, input.workspaceId),
+      eq(contributors.role, "contributor"),
+      ne(contributors.lifecycle, "left"),
+      allocationId === null
+        ? undefined
+        : sql`exists (
+            select 1 from ${payrollAllocations}
+            where ${payrollAllocations.id} = ${allocationId}
+              and ${payrollAllocations.workspaceId} = ${contributors.workspaceId}
+              and ${payrollAllocations.contributorId} = ${contributors.id}
+          )`
+    ))
+    .limit(1);
+  const userId = rows[0]?.userId;
+  return userId ? { userId, contributorId: input.contributorId, allocationId } : null;
+}
+
 async function ensureWorkspaceArchivedNotification(
   db: Database,
   input: {
@@ -836,16 +891,18 @@ export async function getWorkspaceSubscription(
       .returning();
 
   if (archived[0]) {
+    // The workspace closed when the paid period ended, not when somebody first visited it.
+    const closedAt = subscription.periodEnd < now ? subscription.periodEnd : now;
     await db
       .insert(workspaceRetention)
       .values({
         workspaceId,
-        closedAt: now,
+        closedAt,
         updatedAt: now
       })
       .onConflictDoUpdate({
         target: workspaceRetention.workspaceId,
-        set: { closedAt: now, updatedAt: now }
+        set: { closedAt, updatedAt: now }
       });
   }
 
@@ -1344,7 +1401,11 @@ export async function listSubscriptionPayments(
  * was an administrator, or a finance member who was one, never sees the
  * administration notices addressed to them in the past. `contributor_self` is the
  * addressee's own notice and needs no role, so a contributor who has left still
- * reads the notice that says so.
+ * reads the notice that says so - but only the addressee of that exact association:
+ * the reader must be the user the notice's contributor association is linked to, in
+ * the notice's own workspace, and a notice about a payroll allocation is readable
+ * only while that allocation still belongs to that association. A notice that does
+ * not match is never listed, counted, marked read or linked, whoever holds its wallet.
  */
 function notificationVisibleToCurrentRole() {
   const membershipWithRole = (roles: readonly string[]) => sql`exists (
@@ -1353,8 +1414,21 @@ function notificationVisibleToCurrentRole() {
       and ${workspaceMemberships.userId}::text = ${workspaceNotifications.recipientKey}
       and ${workspaceMemberships.role} in (${sql.join(roles.map((role) => sql`${role}`), sql`, `)})
   )`;
+  const addressedToReader = sql`exists (
+    select 1 from ${contributors}
+    where ${contributors.workspaceId} = ${workspaceNotifications.workspaceId}
+      and ${contributors.userId}::text = ${workspaceNotifications.recipientKey}
+      and (${workspaceNotifications.contributorId} is null
+        or ${contributors.id} = ${workspaceNotifications.contributorId})
+      and (${workspaceNotifications.allocationId} is null or exists (
+        select 1 from ${payrollAllocations}
+        where ${payrollAllocations.id} = ${workspaceNotifications.allocationId}
+          and ${payrollAllocations.workspaceId} = ${workspaceNotifications.workspaceId}
+          and ${payrollAllocations.contributorId} = ${contributors.id}
+      ))
+  )`;
   return or(
-    eq(workspaceNotifications.audience, "contributor_self"),
+    and(eq(workspaceNotifications.audience, "contributor_self"), addressedToReader),
     and(
       eq(workspaceNotifications.audience, "organization_admin"),
       membershipWithRole(["organization_admin"])
@@ -1736,7 +1810,6 @@ export async function requestContributorOffboarding(
     const matchingContributor = await tx
       .select({
         id: contributors.id,
-        identityWalletAddress: contributors.identityWalletAddress,
         lifecycle: contributors.lifecycle
       })
       .from(contributors)
@@ -1773,27 +1846,17 @@ export async function requestContributorOffboarding(
       return { status: "already_requested", notificationCreated: false };
     }
 
-    const recipients = await tx
-      .select({ userId: walletIdentities.userId })
-      .from(walletIdentities)
-      .innerJoin(
-        workspaceMemberships,
-        and(
-          eq(workspaceMemberships.userId, walletIdentities.userId),
-          eq(workspaceMemberships.workspaceId, input.workspaceId),
-          eq(workspaceMemberships.role, "contributor")
-        )
-      )
-      .where(
-        eq(walletIdentities.address, contributor.identityWalletAddress)
-      )
-      .limit(1);
-    const notification = recipients[0]
+    const recipient = await resolveContributorNoticeRecipient(tx, {
+      workspaceId: input.workspaceId,
+      contributorId: contributor.id
+    });
+    const notification = recipient
       ? await tx
         .insert(workspaceNotifications)
         .values({
           workspaceId: input.workspaceId,
-          recipientKey: recipients[0].userId,
+          recipientKey: recipient.userId,
+          contributorId: recipient.contributorId,
           eventKey: `contributor-offboarding-request:${contributor.id}`,
           category: "Recovery & Offboarding",
           title: "Review your workspace departure",
@@ -1888,6 +1951,11 @@ export async function recordContributorConfidentialAccountSetup(
           setupTransactionSignature: input.transactionSignature,
           closeTransactionSignature: null,
           closedAt: null,
+          closeFeePayerAddress: null,
+          closeRentDestinationAddress: null,
+          closeReconciliationStatus: null,
+          closeReconciliationReason: null,
+          closeReconciliationCheckedAt: null,
           updatedAt: now
         }
       })
@@ -1903,6 +1971,113 @@ export async function recordContributorConfidentialAccountSetup(
   });
 }
 
+export type ContributorConfidentialAccountCloseEvidence = {
+  closeTransactionSignature: string;
+  /** Whoever paid the transaction fee: the Gas Tank, or the contributor for a close made on their own SOL. */
+  closeFeePayerAddress: string;
+  /** Where the closed account's rent went. Verified closes return it to the contributor's wallet. */
+  closeRentDestinationAddress: string;
+  /** The on-chain time of the close when the finalized transaction reports one. */
+  closedAt: Date | null;
+};
+
+/**
+ * Moves a contributor's confidential account to `closed` after the caller has verified, against
+ * finalized chain data, that the exact token account is gone and that its owner closed it. The
+ * evidence (signature, fee payer, rent destination, on-chain time) is the historical record of
+ * that close and is never rewritten: a repeat call, or a close verified by another request that
+ * got here first, changes nothing and reports `already_closed`.
+ */
+export async function recordContributorConfidentialAccountCloseVerified(
+  db: Database,
+  input: {
+    workspaceId: string;
+    contributorId: string;
+    ownerWalletAddress: string;
+    tokenAccountAddress: string;
+    evidence: ContributorConfidentialAccountCloseEvidence;
+    now?: Date;
+  }
+): Promise<"closed" | "already_closed" | "not_found"> {
+  const now = input.now ?? new Date();
+  const identity = and(
+    eq(contributorConfidentialAccounts.workspaceId, input.workspaceId),
+    eq(contributorConfidentialAccounts.contributorId, input.contributorId),
+    eq(contributorConfidentialAccounts.ownerWalletAddress, input.ownerWalletAddress),
+    eq(contributorConfidentialAccounts.tokenAccountAddress, input.tokenAccountAddress)
+  );
+  return db.transaction(async (tx) => {
+    const rows = await tx
+      .select({
+        status: contributorConfidentialAccounts.status,
+        closeTransactionSignature: contributorConfidentialAccounts.closeTransactionSignature
+      })
+      .from(contributorConfidentialAccounts)
+      .where(identity)
+      .for("update")
+      .limit(1);
+    const row = rows[0];
+    if (!row) return "not_found";
+    if (row.status === "closed" && row.closeTransactionSignature) return "already_closed";
+    if (row.status !== "ready" && row.status !== "closed") return "not_found";
+    await tx
+      .update(contributorConfidentialAccounts)
+      .set({
+        status: "closed",
+        closeTransactionSignature: input.evidence.closeTransactionSignature,
+        closedAt: input.evidence.closedAt ?? now,
+        closeFeePayerAddress: input.evidence.closeFeePayerAddress,
+        closeRentDestinationAddress: input.evidence.closeRentDestinationAddress,
+        closeReconciliationStatus: null,
+        closeReconciliationReason: null,
+        closeReconciliationCheckedAt: null,
+        updatedAt: now
+      })
+      .where(identity);
+    return "closed";
+  });
+}
+
+/**
+ * Records why a confidential account that is gone on-chain has not been confirmed as closed.
+ * Only a `ready` account can carry the state, and it never touches a verified close. The reason
+ * is a fixed code so no provider detail or free text is ever persisted.
+ */
+export async function recordContributorConfidentialAccountCloseReconciliation(
+  db: Database,
+  input: {
+    workspaceId: string;
+    contributorId: string;
+    tokenAccountAddress: string;
+    status: "reconciliation_required" | "manual_review";
+    reason: string;
+    now?: Date;
+  }
+): Promise<boolean> {
+  if (!/^[a-z][a-z_]{0,63}$/.test(input.reason)) {
+    throw new Error("CONFIDENTIAL_ACCOUNT_CLOSE_RECONCILIATION_REASON_INVALID");
+  }
+  const now = input.now ?? new Date();
+  const rows = await db
+    .update(contributorConfidentialAccounts)
+    .set({
+      closeReconciliationStatus: input.status,
+      closeReconciliationReason: input.reason,
+      closeReconciliationCheckedAt: now,
+      updatedAt: now
+    })
+    .where(
+      and(
+        eq(contributorConfidentialAccounts.workspaceId, input.workspaceId),
+        eq(contributorConfidentialAccounts.contributorId, input.contributorId),
+        eq(contributorConfidentialAccounts.tokenAccountAddress, input.tokenAccountAddress),
+        eq(contributorConfidentialAccounts.status, "ready")
+      )
+    )
+    .returning({ contributorId: contributorConfidentialAccounts.contributorId });
+  return rows.length > 0;
+}
+
 export async function completeContributorOffboarding(
   db: Database,
   input: {
@@ -1915,13 +2090,13 @@ export async function completeContributorOffboarding(
   }
 ): Promise<"completed" | "already_completed" | "outstanding_obligations" | "not_found"> {
   const now = input.now ?? new Date();
-  const disposition = getContributorDepartureDisposition(Boolean(input.closeTransactionSignature));
   return db.transaction(async (tx) => {
     const matchingContributor = await tx
       .select({
         id: contributors.id,
         displayName: contributors.displayName,
-        lifecycle: contributors.lifecycle
+        lifecycle: contributors.lifecycle,
+        linkedUserId: contributors.userId
       })
       .from(contributors)
       .where(
@@ -1936,6 +2111,11 @@ export async function completeContributorOffboarding(
       .limit(1);
     const matchedContributor = matchingContributor[0];
     if (!matchedContributor) return "not_found";
+    // The wallet only proves who is signing. The association must belong to the user who is
+    // leaving, so a departure can never be completed (or announced) for someone else's association.
+    if (matchedContributor.linkedUserId !== null && matchedContributor.linkedUserId !== input.userId) {
+      return "not_found";
+    }
     if (matchedContributor.lifecycle === "left") {
       const completedRows = await tx
         .select({
@@ -1967,7 +2147,14 @@ export async function completeContributorOffboarding(
     if (openAllocations.length > 0) return "outstanding_obligations";
 
     const account = await tx
-      .select({ status: contributorConfidentialAccounts.status })
+      .select({
+        status: contributorConfidentialAccounts.status,
+        closeTransactionSignature:
+          contributorConfidentialAccounts.closeTransactionSignature,
+        closeFeePayerAddress: contributorConfidentialAccounts.closeFeePayerAddress,
+        closeRentDestinationAddress:
+          contributorConfidentialAccounts.closeRentDestinationAddress
+      })
       .from(contributorConfidentialAccounts)
       .where(
         and(
@@ -1976,16 +2163,29 @@ export async function completeContributorOffboarding(
         )
       )
       .limit(1);
-    if (
-      account[0]?.status === "ready" &&
-      !input.closeTransactionSignature
-    ) {
+    const accountRow = account[0];
+    // A close that was already verified and recorded (for example while checking whether leaving
+    // is safe) is the account's close of record: the departure completes against it even when this
+    // call carries no signature, and the recorded evidence is never replaced.
+    const verifiedPriorClose =
+      accountRow?.status === "closed" && accountRow.closeTransactionSignature
+        ? accountRow.closeTransactionSignature
+        : null;
+    const closeTransactionSignature = verifiedPriorClose ?? input.closeTransactionSignature;
+    if (accountRow?.status === "ready" && !closeTransactionSignature) {
       return "not_found";
     }
+    const disposition = getContributorDepartureDisposition(Boolean(closeTransactionSignature));
 
+    // An association that was never linked is linked to the authenticated user now, so the notice
+    // below stays readable to the person it is addressed to after they have left.
     await tx
       .update(contributors)
-      .set({ lifecycle: "left", updatedAt: now })
+      .set({
+        lifecycle: "left",
+        userId: matchedContributor.linkedUserId ?? input.userId,
+        updatedAt: now
+      })
       .where(
         and(
           eq(contributors.id, input.contributorId),
@@ -2000,7 +2200,7 @@ export async function completeContributorOffboarding(
         workspaceId: input.workspaceId,
         completedAt: now,
         manualAccountClose: disposition.manualAccountClose,
-        closeTransactionSignature: input.closeTransactionSignature,
+        closeTransactionSignature,
         associationRemovedAt: now,
         status: "completed"
       })
@@ -2009,20 +2209,23 @@ export async function completeContributorOffboarding(
         set: {
           completedAt: now,
           manualAccountClose: disposition.manualAccountClose,
-          closeTransactionSignature: input.closeTransactionSignature,
+          closeTransactionSignature,
           automaticCleanupEligibleAt: null,
           associationRemovedAt: now,
           status: "completed"
         }
       });
 
-    if (input.closeTransactionSignature) {
+    if (closeTransactionSignature && !verifiedPriorClose) {
       await tx
         .update(contributorConfidentialAccounts)
         .set({
           status: "closed",
-          closeTransactionSignature: input.closeTransactionSignature,
+          closeTransactionSignature,
           closedAt: now,
+          closeReconciliationStatus: null,
+          closeReconciliationReason: null,
+          closeReconciliationCheckedAt: null,
           updatedAt: now
         })
         .where(
@@ -2052,10 +2255,18 @@ export async function completeContributorOffboarding(
       status: "finalized",
       referenceType: "contributor_offboarding",
       referenceId: input.contributorId,
-      transactionSignature: input.closeTransactionSignature,
+      transactionSignature: closeTransactionSignature,
       metadata: {
         manualAccountClose: disposition.manualAccountClose,
-        departureMode: disposition.departureMode
+        departureMode: disposition.departureMode,
+        // Who paid for the close and who received its rent stay on the record when they were
+        // verified from chain data, including a legacy close the contributor paid for themselves.
+        ...(verifiedPriorClose && accountRow?.closeFeePayerAddress
+          ? { closeFeePayerAddress: accountRow.closeFeePayerAddress }
+          : {}),
+        ...(verifiedPriorClose && accountRow?.closeRentDestinationAddress
+          ? { closeRentDestinationAddress: accountRow.closeRentDestinationAddress }
+          : {})
       },
       createdAt: now
       })
@@ -2070,6 +2281,7 @@ export async function completeContributorOffboarding(
       .values({
         workspaceId: input.workspaceId,
         recipientKey: input.userId,
+        contributorId: input.contributorId,
         eventKey: `contributor-offboarding-completed:${input.contributorId}`,
         category: "Recovery & Offboarding",
         title: "You have left the workspace",
@@ -2162,7 +2374,6 @@ export async function cleanupEligibleContributorAssociations(
         .select({
           id: contributors.id,
           displayName: contributors.displayName,
-          identityWalletAddress: contributors.identityWalletAddress,
           lifecycle: contributors.lifecycle
         })
         .from(contributors)
@@ -2245,25 +2456,17 @@ export async function cleanupEligibleContributorAssociations(
               ]
             });
         }
-        const affectedRecipients = await tx
-          .select({ userId: walletIdentities.userId })
-          .from(walletIdentities)
-          .innerJoin(
-            workspaceMemberships,
-            and(
-              eq(workspaceMemberships.userId, walletIdentities.userId),
-              eq(workspaceMemberships.workspaceId, candidate.workspaceId),
-              eq(workspaceMemberships.role, "contributor")
-            )
-          )
-          .where(eq(walletIdentities.address, contributor.identityWalletAddress))
-          .limit(1);
-        if (affectedRecipients[0]) {
+        const affectedRecipient = await resolveContributorNoticeRecipient(tx, {
+          workspaceId: candidate.workspaceId,
+          contributorId: contributor.id
+        });
+        if (affectedRecipient) {
           await tx
             .insert(workspaceNotifications)
             .values({
               workspaceId: candidate.workspaceId,
-              recipientKey: affectedRecipients[0].userId,
+              recipientKey: affectedRecipient.userId,
+              contributorId: affectedRecipient.contributorId,
               eventKey: `contributor-association-cleanup-deferred:${contributor.id}:${eligibleAt.getTime()}`,
               category: "Recovery & Offboarding",
               title: "Workspace association cleanup delayed",
@@ -2299,29 +2502,19 @@ export async function cleanupEligibleContributorAssociations(
         return "deferred" as const;
       }
 
-      const recipients = await tx
-        .select({ userId: walletIdentities.userId })
-        .from(walletIdentities)
-        .innerJoin(
-          workspaceMemberships,
-          and(
-            eq(workspaceMemberships.userId, walletIdentities.userId),
-            eq(workspaceMemberships.workspaceId, candidate.workspaceId),
-            eq(workspaceMemberships.role, "contributor")
-          )
-        )
-        .where(
-          eq(walletIdentities.address, contributor.identityWalletAddress)
-        )
-        .limit(1);
-      const recipient = recipients[0]?.userId;
+      const noticeRecipient = await resolveContributorNoticeRecipient(tx, {
+        workspaceId: candidate.workspaceId,
+        contributorId: contributor.id
+      });
+      const recipient = noticeRecipient?.userId;
       const disposition = getAutomaticContributorCleanupDisposition();
-      if (recipient) {
+      if (noticeRecipient) {
         await tx
           .insert(workspaceNotifications)
           .values({
             workspaceId: candidate.workspaceId,
-            recipientKey: recipient,
+            recipientKey: noticeRecipient.userId,
+            contributorId: noticeRecipient.contributorId,
             eventKey: `contributor-association-cleanup:${contributor.id}`,
             category: "Recovery & Offboarding",
             title: "Workspace association removed",
@@ -2613,7 +2806,8 @@ export async function acceptContributorInvitation(
           identityWalletAddress:
             contributors.identityWalletAddress,
           contributorRole: contributors.role,
-          lifecycle: contributors.lifecycle
+          lifecycle: contributors.lifecycle,
+          linkedUserId: contributors.userId
         })
         .from(contributorInvitations)
         .innerJoin(
@@ -2646,7 +2840,9 @@ export async function acceptContributorInvitation(
     }
     if (
       invitation.identityWalletAddress !==
-      input.walletAddress
+      input.walletAddress ||
+      (invitation.linkedUserId !== null &&
+        invitation.linkedUserId !== input.userId)
     ) {
       throw new Error(
         "The authenticated wallet does not match this invitation."
@@ -2723,11 +2919,15 @@ export async function acceptContributorInvitation(
       }
     }
 
+    // The wallet has authenticated as this association, so the association is linked to the
+    // authenticated user here, once. Every later notice for the contributor is routed through
+    // this link instead of a wallet address lookup.
     await tx
       .update(contributors)
       .set({
         lifecycle: "active",
         onboardingStatus: "complete",
+        userId: input.userId,
         updatedAt: now
       })
       .where(and(
@@ -4025,17 +4225,19 @@ export async function archiveExpiredWorkspaceSubscriptions(
         periodEnd: workspaceSubscriptions.periodEnd
       });
     for (const subscription of expired) {
+      // The scheduled run only records the transition; the closure time is the paid-through boundary.
+      const closedAt = subscription.periodEnd && subscription.periodEnd < now ? subscription.periodEnd : now;
       await tx
         .insert(workspaceRetention)
         .values({
           workspaceId: subscription.workspaceId,
-          closedAt: now,
+          closedAt,
           updatedAt: now
         })
         .onConflictDoUpdate({
           target: workspaceRetention.workspaceId,
           set: {
-            closedAt: now,
+            closedAt,
             updatedAt: now
           }
         });
@@ -5522,7 +5724,8 @@ export async function recordVerifiedPayrollClaimSettlement(
   const now = input.now ?? new Date();
   return db.transaction(async (tx) => {
     const rows = await tx.select({
-      id: payrollAllocations.id, amountBaseUnits: payrollAllocations.amountBaseUnits,
+      id: payrollAllocations.id, contributorId: payrollAllocations.contributorId,
+      amountBaseUnits: payrollAllocations.amountBaseUnits,
       claimId: payrollAllocations.claimId, claimAddress: payrollAllocations.claimAddress,
       status: payrollAllocations.status, transactionSignature: payrollAllocations.transactionSignature,
       settlementSignature: payrollAllocations.settlementSignature,
@@ -5597,16 +5800,26 @@ export async function recordVerifiedPayrollClaimSettlement(
         throw new Error("The payroll settlement ledger entry conflicts with finalized evidence.");
       }
     }
-    await tx.insert(workspaceNotifications).values([{
-      workspaceId: input.workspaceId, recipientKey: input.contributorUserId,
-      eventKey: ledgerKey, category: "Payroll & Claims",
-      title: "Confidential payroll claim settled",
-      body: `Your confidential payroll allocation was transferred to your confidential account. Finalized transaction: ${input.settlementSignature}`,
-      destination: `/workspace/${input.workspaceId}/compensation`,
-      audience: "contributor_self" as const, createdAt: now
-    }]).onConflictDoNothing({
-      target: [workspaceNotifications.workspaceId, workspaceNotifications.eventKey, workspaceNotifications.recipientKey]
+    // The notice goes to the user the allocation's own contributor association is linked to. The
+    // signed-in user is only checked against that association; they never choose who is notified.
+    const claimRecipient = await resolveContributorNoticeRecipient(tx, {
+      workspaceId: input.workspaceId,
+      contributorId: allocation.contributorId,
+      allocationId: input.allocationId
     });
+    if (claimRecipient && claimRecipient.userId === input.contributorUserId) {
+      await tx.insert(workspaceNotifications).values([{
+        workspaceId: input.workspaceId, recipientKey: claimRecipient.userId,
+        contributorId: claimRecipient.contributorId, allocationId: claimRecipient.allocationId,
+        eventKey: ledgerKey, category: "Payroll & Claims",
+        title: "Confidential payroll claim settled",
+        body: `Your confidential payroll allocation was transferred to your confidential account. Finalized transaction: ${input.settlementSignature}`,
+        destination: `/workspace/${input.workspaceId}/compensation`,
+        audience: "contributor_self" as const, createdAt: now
+      }]).onConflictDoNothing({
+        target: [workspaceNotifications.workspaceId, workspaceNotifications.eventKey, workspaceNotifications.recipientKey]
+      });
+    }
     const financeMembers = await tx.select({ userId: workspaceMemberships.userId })
       .from(workspaceMemberships).where(and(
         eq(workspaceMemberships.workspaceId, input.workspaceId),
@@ -5614,7 +5827,8 @@ export async function recordVerifiedPayrollClaimSettlement(
       ));
     if (financeMembers.length > 0) {
       await tx.insert(workspaceNotifications).values(financeMembers.map((member) => ({
-        workspaceId: input.workspaceId, recipientKey: member.userId, eventKey: ledgerKey,
+        workspaceId: input.workspaceId, recipientKey: member.userId, allocationId: input.allocationId,
+        eventKey: ledgerKey,
         category: "Payroll & Claims", title: "Confidential payroll settlement finalized",
         body: "A confidential payroll transfer and Claim PDA transition were verified at finality and reconciled to the reserve balance.",
         destination: `/workspace/${input.workspaceId}/ledger`,
@@ -5674,7 +5888,6 @@ export async function recordPayrollRecovery(
       .select({
         id: payrollAllocations.id,
         contributorId: payrollAllocations.contributorId,
-        contributorWalletAddress: contributors.identityWalletAddress,
         amountBaseUnits: payrollAllocations.amountBaseUnits,
         claimId: payrollAllocations.claimId,
         claimAddress: payrollAllocations.claimAddress,
@@ -5843,30 +6056,37 @@ export async function recordPayrollRecovery(
         ]
       });
 
-    const contributorUsers = await tx
-      .select({ userId: walletIdentities.userId })
-      .from(walletIdentities)
-      .where(eq(walletIdentities.address, allocation.contributorWalletAddress));
-    await tx
-      .insert(workspaceNotifications)
-      .values(contributorUsers.map((contributor) => ({
-        workspaceId: input.workspaceId,
-        recipientKey: contributor.userId,
-        eventKey: `payroll-recovery:${input.allocationId}`,
-        category: "Recovery & Offboarding",
-        title: "Unclaimed payroll restored to the reserve",
-        body: `The unclaimed payroll allocation was restored to the workspace's confidential reserve. Finalized transaction: ${input.signature}`,
-        destination: `/workspace/${input.workspaceId}/compensation`,
-        audience: "contributor_self" as const,
-        createdAt: now
-      })))
-      .onConflictDoNothing({
-        target: [
-          workspaceNotifications.workspaceId,
-          workspaceNotifications.eventKey,
-          workspaceNotifications.recipientKey
-        ]
-      });
+    // Only the allocation's own contributor association is told, through its linked user.
+    // The wallet address recorded on the allocation is never used to look a recipient up.
+    const recoveryRecipient = await resolveContributorNoticeRecipient(tx, {
+      workspaceId: input.workspaceId,
+      contributorId: allocation.contributorId,
+      allocationId: input.allocationId
+    });
+    if (recoveryRecipient) {
+      await tx
+        .insert(workspaceNotifications)
+        .values({
+          workspaceId: input.workspaceId,
+          recipientKey: recoveryRecipient.userId,
+          contributorId: recoveryRecipient.contributorId,
+          allocationId: recoveryRecipient.allocationId,
+          eventKey: `payroll-recovery:${input.allocationId}`,
+          category: "Recovery & Offboarding",
+          title: "Unclaimed payroll restored to the reserve",
+          body: `The unclaimed payroll allocation was restored to the workspace's confidential reserve. Finalized transaction: ${input.signature}`,
+          destination: `/workspace/${input.workspaceId}/compensation`,
+          audience: "contributor_self" as const,
+          createdAt: now
+        })
+        .onConflictDoNothing({
+          target: [
+            workspaceNotifications.workspaceId,
+            workspaceNotifications.eventKey,
+            workspaceNotifications.recipientKey
+          ]
+        });
+    }
 
     const financeMembers = await tx
       .select({ userId: workspaceMemberships.userId })
@@ -5883,6 +6103,7 @@ export async function recordPayrollRecovery(
       .values(financeMembers.map((member) => ({
         workspaceId: input.workspaceId,
         recipientKey: member.userId,
+        allocationId: input.allocationId,
         eventKey: `payroll-recovery:${input.allocationId}`,
         category: "Recovery & Offboarding",
         title: "Confidential payroll recovery finalized",
@@ -6376,15 +6597,17 @@ export async function recordVerifiedPublicCashOutLedger(
       status = "duplicate";
     }
 
-    const contributorUsers = await tx.select({
-      userId: walletIdentities.userId
-    }).from(walletIdentities).where(
-      eq(walletIdentities.address, input.contributorWalletAddress)
-    );
-    if (contributorUsers.length > 0) {
-      await tx.insert(workspaceNotifications).values(contributorUsers.map((user) => ({
+    // The wallet in this record only proved who signed. The notice goes to the user the exact
+    // contributor association of this workspace is linked to.
+    const cashOutRecipient = await resolveContributorNoticeRecipient(tx, {
+      workspaceId: input.workspaceId,
+      contributorId: input.contributorId
+    });
+    if (cashOutRecipient) {
+      await tx.insert(workspaceNotifications).values({
         workspaceId: input.workspaceId,
-        recipientKey: user.userId,
+        recipientKey: cashOutRecipient.userId,
+        contributorId: cashOutRecipient.contributorId,
         eventKey: idempotencyKey,
         category: "Payroll & Claims",
         title: input.kind === "confidential_withdrawal"
@@ -6394,7 +6617,7 @@ export async function recordVerifiedPublicCashOutLedger(
         destination: `/workspace/${input.workspaceId}/compensation`,
         audience: "contributor_self" as const,
         createdAt: now
-      }))).onConflictDoNothing({
+      }).onConflictDoNothing({
         target: [
           workspaceNotifications.workspaceId,
           workspaceNotifications.eventKey,
@@ -6457,20 +6680,17 @@ export async function recordVerifiedPayrollClaimFinalizationEvent(
       id: payrollAllocations.id,
       workspaceId: payrollAllocations.workspaceId,
       payrollRunId: payrollAllocations.payrollRunId,
+      contributorId: payrollAllocations.contributorId,
       status: payrollAllocations.status,
       claimAddress: payrollAllocations.claimAddress,
       transactionSignature: payrollAllocations.transactionSignature,
-      settlementSignature: payrollAllocations.settlementSignature,
-      contributorUserId: walletIdentities.userId
+      settlementSignature: payrollAllocations.settlementSignature
     }).from(payrollAllocations).innerJoin(
       contributors,
       and(
         eq(contributors.id, payrollAllocations.contributorId),
         eq(contributors.workspaceId, payrollAllocations.workspaceId)
       )
-    ).leftJoin(
-      walletIdentities,
-      eq(walletIdentities.address, contributors.identityWalletAddress)
     ).where(and(
       eq(payrollAllocations.id, input.allocationId),
       eq(payrollAllocations.workspaceId, input.workspaceId),
@@ -6539,11 +6759,20 @@ export async function recordVerifiedPayrollClaimFinalizationEvent(
       status = "duplicate";
     }
 
-    // Replays repair missing notification rows without creating duplicates.
-    if (allocation.contributorUserId) {
+    // Replays repair missing notification rows without creating duplicates. The contributor
+    // notice goes to the user the allocation's own association is linked to, never to whoever
+    // holds the wallet address.
+    const finalizationRecipient = await resolveContributorNoticeRecipient(tx, {
+      workspaceId: input.workspaceId,
+      contributorId: allocation.contributorId,
+      allocationId: input.allocationId
+    });
+    if (finalizationRecipient) {
       await tx.insert(workspaceNotifications).values({
         workspaceId: input.workspaceId,
-        recipientKey: allocation.contributorUserId,
+        recipientKey: finalizationRecipient.userId,
+        contributorId: finalizationRecipient.contributorId,
+        allocationId: finalizationRecipient.allocationId,
         eventKey: key,
         category: "Payroll & Claims",
         title: "Payroll claim finalized",
@@ -6572,6 +6801,7 @@ export async function recordVerifiedPayrollClaimFinalizationEvent(
       await tx.insert(workspaceNotifications).values(financeMembers.map((member) => ({
         workspaceId: input.workspaceId,
         recipientKey: member.userId,
+        allocationId: input.allocationId,
         eventKey: key,
         category: "Payroll & Claims",
         title: "Payroll claim finalization verified",
@@ -7021,6 +7251,43 @@ export async function listPreparedGasTankOperationsForOwner(
     ))
     .orderBy(asc(gasTankOperations.createdAt))
     .limit(101);
+}
+
+export type SponsoredCircleAccountCreationState = "none" | "in_flight" | "paid";
+
+/**
+ * Whether the Gas Tank of this workspace has already paid, or is paying, to create this wallet's
+ * Circle-USDC associated account as part of a cash-out. That rent is a permanent cost that goes to
+ * the contributor's own account, and the contributor can close the account and keep its rent, so
+ * the Gas Tank funds that creation at most once per wallet; any later one is the contributor's own.
+ *
+ *  - `in_flight`: a sponsored transaction that includes the creation is signed and not yet final.
+ *    It may still land, so the caller must wait and must not start another.
+ *  - `paid`: a sponsored transaction that includes the creation finalized.
+ *
+ * A failed or cancelled operation spent nothing and counts for neither.
+ */
+export async function findSponsoredCircleAccountCreation(
+  db: Database,
+  workspaceId: string,
+  ownerAddress: string
+): Promise<SponsoredCircleAccountCreationState> {
+  const rows = await db
+    .select({ status: gasTankOperations.status })
+    .from(gasTankOperations)
+    .where(and(
+      eq(gasTankOperations.workspaceId, workspaceId),
+      eq(gasTankOperations.operationType, "contributor_cash_out"),
+      inArray(gasTankOperations.status, ["prepared", "finalized"]),
+      sql`${gasTankOperations.operationData}->>'ownerAddress' = ${ownerAddress}`,
+      sql`${gasTankOperations.operationData}->'actions' @> ${JSON.stringify(["create_destination_account"])}::jsonb`
+    ))
+    // An in-flight operation outranks any number of finalized ones.
+    .orderBy(desc(sql`${gasTankOperations.status} = 'prepared'`))
+    .limit(1);
+  const row = rows[0];
+  if (!row) return "none";
+  return row.status === "prepared" ? "in_flight" : "paid";
 }
 
 /** Finds only prepared confidential-account sponsorships owned by this contributor. */

@@ -152,8 +152,6 @@ const GAS_TANK_ERROR_MESSAGES: Record<string, string> = {
     "The sponsored request was not in the expected format, so nothing was signed. Reload the page and retry.",
   confidential_account_close_not_eligible:
     "This account cannot be closed while qualifying compensation obligations remain.",
-  confidential_account_close_not_sponsored:
-    "This account closure was not paid for through workspace sponsorship, so Paylore cannot accept it as your departure closure. Please contact your workspace administrator.",
   workspace_busy:
     "Another payroll claim or recovery is being reconciled for this workspace. Retry after it finishes.",
   workspace_reserve_not_initialized:
@@ -324,6 +322,14 @@ export const CONTRIBUTOR_SPONSORSHIP_UNAVAILABLE_MESSAGE =
 export const CASH_OUT_OWN_WALLET_FALLBACK_MESSAGE =
   "Workspace sponsorship is unavailable or has insufficient SOL. You can pay the network fee with your connected wallet to continue.";
 
+/**
+ * Same choice for the unwrap, which can also create the contributor's Circle-USDC token account.
+ * The own wallet then pays everything the workspace would have: the network fee and, only if that
+ * account does not exist yet, its one-time rent. Nothing is charged until the wallet signs.
+ */
+export const UNWRAP_OWN_WALLET_FALLBACK_MESSAGE =
+  "Workspace sponsorship is unavailable or has insufficient SOL. You can pay with your connected wallet to continue: it pays the network fee and, if your Circle USDC token account does not exist yet, the one-time rent (about 0.002 SOL) to create it.";
+
 /** Server codes that all mean "sponsorship is not available" and reveal nothing more to a contributor. */
 const NEUTRAL_SPONSORSHIP_CODES = new Set([
   "sponsorship_unavailable",
@@ -357,6 +363,28 @@ export function describeContributorSponsoredError(
   return code && ADMINISTRATOR_ACTION_CODES.has(code)
     ? `${text} Ask a workspace administrator to resolve this.`
     : text;
+}
+
+/**
+ * What a contributor is told when leaving a workspace cannot yet be settled against the state of
+ * their confidential account on the network. Every case changes nothing, so each message says so.
+ * Returns null for codes that are not about the account's closure.
+ */
+export function describeOffboardingCloseFailure(
+  code: string | null | undefined
+): string | null {
+  switch (code) {
+    case "confidential_account_close_reconciliation_pending":
+      return "Your confidential account is no longer on the network, but Paylore could not yet verify the transaction that closed it. Nothing was changed. Try leaving again in a few minutes.";
+    case "confidential_account_close_not_final":
+      return "Your account closure has not been confirmed as final on the network yet. Nothing was changed. Try leaving again in a moment.";
+    case "confidential_account_close_manual_review":
+      return "The network record of your confidential account's closure does not match what Paylore has on file, so your departure is on hold for review. Nothing was changed. Contact your workspace administrator.";
+    case "confidential_account_close_mismatch":
+      return "The confidential account Paylore has on file is not the account for your wallet, so it cannot be treated as closed. Nothing was changed. Contact your workspace administrator.";
+    default:
+      return null;
+  }
 }
 
 /** Why the server could not verify a contributor's confidential account setup transaction. */

@@ -73,7 +73,8 @@ describe("contributor invitation de-duplication", () => {
     const fixture = fakeDatabase([[{
       id: "invitation-a", workspaceId: "workspace-a", contributorId: "contributor-a",
       acceptedAt: null, expiresAt: new Date("2026-11-09T00:00:00.000Z"),
-      identityWalletAddress: "wallet-a", contributorRole: "contributor", lifecycle: "invited"
+      identityWalletAddress: "wallet-a", contributorRole: "contributor", lifecycle: "invited",
+      linkedUserId: null
     }]], (table) => table === contributorInvitations ? [{ id: "invitation-a", tokenHash: "duplicate-token-hash" }] : []);
     const result = await acceptContributorInvitation(fixture.db, {
       tokenHash: "token-hash", userId: "user-a", walletAddress: "wallet-a", now

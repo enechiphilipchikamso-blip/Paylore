@@ -150,6 +150,17 @@ export async function buildWrappedUsdcUnwrapPlan(input: {
   unwrappedMintAddress: string;
   tokenWrapProgramAddress: string;
   amount: bigint;
+  /**
+   * Who pays the rent if the owner's Circle-USDC associated account has to be created: the owner
+   * (the default) or, for a Gas-Tank-sponsored cash-out, the Gas Tank that is also the fee payer.
+   * The creation is idempotent, so a funder is never charged for an account that already exists.
+   */
+  destinationAccountFunderAddress?: string;
+  /**
+   * Whether the plan creates that account. Pass `false` once the account is known to exist, so the
+   * plan is the unwrap alone and no rent is at stake. Defaults to `true`.
+   */
+  createDestinationAccount?: boolean;
 }): Promise<{
   plan: InstructionPlan;
   sourceTokenAccount: string;
@@ -157,6 +168,8 @@ export async function buildWrappedUsdcUnwrapPlan(input: {
   wrappedMintAuthority: string;
   unwrappedEscrow: string;
   expectedWrappedMintAddress: string;
+  /** The address that pays the destination account's rent, or `null` when the plan never creates it. */
+  destinationAccountFunderAddress: string | null;
 }> {
   if (input.amount <= 0n || input.amount > U64_MAX) {
     throw new Error("The unwrap amount must be a positive u64 value.");
@@ -200,14 +213,19 @@ export async function buildWrappedUsdcUnwrapPlan(input: {
   });
 
   const payer = createNoopSigner(owner);
-  const createDestinationAccount =
-    await getCreateAssociatedTokenIdempotentInstructionAsync({
-      payer,
-      ata: destinationTokenAccount,
-      owner,
-      mint: unwrappedMint,
-      tokenProgram: TOKEN_PROGRAM_ADDRESS
-    });
+  const createsDestinationAccount = input.createDestinationAccount !== false;
+  const destinationFunder = createsDestinationAccount
+    ? address(input.destinationAccountFunderAddress ?? input.ownerAddress)
+    : null;
+  const createDestinationAccount = destinationFunder
+    ? await getCreateAssociatedTokenIdempotentInstructionAsync({
+        payer: createNoopSigner(destinationFunder),
+        ata: destinationTokenAccount,
+        owner,
+        mint: unwrappedMint,
+        tokenProgram: TOKEN_PROGRAM_ADDRESS
+      })
+    : null;
   const unwrap = getUnwrapInstruction(
     {
       unwrappedEscrow,
@@ -250,14 +268,16 @@ export async function buildWrappedUsdcUnwrapPlan(input: {
   }
 
   return {
-    plan: nonDivisibleSequentialInstructionPlan([
-      createDestinationAccount,
-      unwrap
-    ]),
+    // Always a sequential plan, so the Token Wrap instruction is found the same way whether or not
+    // the account has to be created first.
+    plan: nonDivisibleSequentialInstructionPlan(
+      createDestinationAccount ? [createDestinationAccount, unwrap] : [unwrap]
+    ),
     sourceTokenAccount,
     destinationTokenAccount,
     wrappedMintAuthority,
     unwrappedEscrow,
-    expectedWrappedMintAddress: expectedWrappedMint
+    expectedWrappedMintAddress: expectedWrappedMint,
+    destinationAccountFunderAddress: destinationFunder
   };
 }

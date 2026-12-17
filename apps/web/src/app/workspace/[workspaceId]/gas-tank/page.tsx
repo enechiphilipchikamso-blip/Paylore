@@ -4,6 +4,7 @@ import {
   getWorkspaceGasTank,
   getWorkspaceGasTankSponsorshipWindow,
   listGasTankUnsolicitedInbound,
+  listUnresolvedGasTankCashOutOperations,
   listWorkspaceGasTankOperations,
   listWorkspaceLedgerEntries
 } from "@paylore/database";
@@ -12,6 +13,10 @@ import {
   WorkspaceNavigation
 } from "../../../../components/workspace/WorkspaceNavigation";
 import { GasTankActions } from "../../../../components/workspace/GasTankActions";
+import {
+  toUnresolvedCashOutView,
+  type UnresolvedCashOutView
+} from "../../../../components/workspace/gas-tank-cash-out-cleanup-view";
 import { getWorkspacePageContext } from "../../../../server/workspace-page-context";
 import { getWorkspaceGasTankSnapshot } from "../../../../server/gas-tank";
 import { logServerFailure } from "../../../../server/server-error-log";
@@ -151,6 +156,17 @@ export default async function WorkspaceGasTankPage({
         : String(entry.recordedAt)
     }));
 
+  // Cash-outs whose temporary proof accounts are not closed yet. A completed cash-out stays
+  // completed while its cleanup is pending; this is a status record only.
+  let unresolvedCashOuts: UnresolvedCashOutView[] = [];
+  try {
+    unresolvedCashOuts = (
+      await listUnresolvedGasTankCashOutOperations(context.db, workspaceId)
+    ).map(toUnresolvedCashOutView);
+  } catch (error) {
+    logServerFailure("gas_tank_page_cash_out_cleanup_unavailable", error);
+  }
+
   return (
     <div className="protected-wrap workspace-page">
       <WorkspaceNavigation
@@ -184,6 +200,7 @@ export default async function WorkspaceGasTankPage({
           archive={archive}
           archiveBudget={archiveBudget}
           unsolicitedInbound={unsolicitedInbound}
+          unresolvedCashOuts={unresolvedCashOuts}
           latestFunding={latestFunding
             ? {
                 signature: latestFunding.transactionSignature!,

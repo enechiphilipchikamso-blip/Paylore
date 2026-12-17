@@ -5,8 +5,10 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import {
   beginGasTankOperationAttempt,
+  findSponsoredCircleAccountCreation,
   findWorkspaceContributorByWallet,
   getContributorConfidentialAccount,
+  getGasTankCashOutOperationByKey,
   getWorkspaceDeletionState,
   getWorkspaceForUser,
   getWorkspaceGasTankOperationByIdempotencyKey,
@@ -27,6 +29,7 @@ import { readSolanaRpc } from "./solana/rpc";
 import { assertSponsoredCost, GasTankSponsorshipPolicyError } from "./gas-tank-sponsorship-policy";
 import {
   assertAllowedContributorSponsoredMessage,
+  listContributorProofAccountCreations,
   MAX_CONTRIBUTOR_SPONSORED_RENT_PER_TRANSACTION_LAMPORTS,
   MAX_SPONSORED_CASH_OUT_OPERATION_COST_LAMPORTS,
   MAX_SPONSORED_CLOSE_OPERATION_COST_LAMPORTS,
@@ -45,6 +48,15 @@ import {
   evaluateWorkspaceOperation,
   type WorkspaceEntitlement
 } from "./workspace-operation-policy";
+import {
+  bindCashOutTransactionSignature,
+  CASH_OUT_OPERATION_KEY_PATTERN,
+  CashOutAdmissionError,
+  checkCashOutAdmission,
+  registerCashOutTransaction,
+  settleCashOutOperation,
+  type CashOutRegistration
+} from "./gas-tank-cash-out-core";
 import {
   ArchiveSponsorBudgetError,
   archiveReservationKey,
@@ -71,7 +83,13 @@ import {
  */
 
 const requestSchema = z.object({
-  transactionBase64: z.string().min(1).max(4_096)
+  transactionBase64: z.string().min(1).max(4_096),
+  /**
+   * One random key per cash-out plan, sent with every transaction of that plan. It binds the
+   * Gas-Tank-funded proof accounts and the withdrawal to one durable parent operation, so a plan
+   * that is interrupted can be settled and its temporary accounts cleaned up.
+   */
+  operationKey: z.string().regex(CASH_OUT_OPERATION_KEY_PATTERN).optional()
 }).strict();
 const MAX_REQUEST_BYTES = 5_000;
 const idempotencyWindowMs = 24 * 60 * 60 * 1_000;
@@ -94,6 +112,8 @@ const FAMILY_SETTINGS: Record<ContributorSponsoredFamily, {
 };
 
 type Database = ReturnType<typeof getDatabase>;
+
+const PENDING_BODY = { error: "sponsored_relay_pending" } as const;
 
 async function contributorContext(workspaceId: string) {
   const session = await getSessionState();
@@ -321,6 +341,59 @@ async function archiveBudgetCanCover(db: Database, workspaceId: string, lamports
   return remaining !== null && remaining >= lamports;
 }
 
+/** What the contributor is told when a cash-out step is refused before anything was signed. */
+function cashOutRefusalResponse(code: CashOutAdmissionError["code"]): NextResponse {
+  switch (code) {
+    case "cash_out_operation_key_required":
+      return NextResponse.json({ error: "invalid_sponsorship_request" }, { status: 400 });
+    case "cash_out_withdraw_in_progress":
+      // The earlier withdrawal may still land, so the caller waits and never starts another.
+      return NextResponse.json(PENDING_BODY, { status: 409 });
+    case "cash_out_operation_settled":
+    case "cash_out_proof_account_conflict":
+      return NextResponse.json({ error: "sponsored_relay_conflict" }, { status: 409 });
+  }
+}
+
+/** Longest a settlement may delay a response; the scheduled reconciler finishes anything left. */
+const PARENT_SETTLEMENT_BUDGET_MS = 6_000;
+
+async function settleCashOutParent(
+  db: Database,
+  input: {
+    family: ContributorSponsoredFamily;
+    workspaceId: string;
+    ownerAddress: string;
+    operationKey: string | null;
+  }
+): Promise<void> {
+  if (input.family !== "contributor_cash_out" || !input.operationKey) return;
+  const operationKey = input.operationKey;
+  const settle = async () => {
+    const operation = await getGasTankCashOutOperationByKey(db, {
+      workspaceId: input.workspaceId,
+      ownerAddress: input.ownerAddress,
+      operationKey
+    });
+    if (!operation) return;
+    await settleCashOutOperation(db, readSolanaRpc, {
+      workspaceId: input.workspaceId,
+      operationId: operation.id
+    });
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      settle(),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, PARENT_SETTLEMENT_BUDGET_MS); })
+    ]);
+  } catch (error) {
+    logServerFailure("sponsored_contributor_relay_cash_out_settlement_failed", error);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
  * Preflight: is Gas Tank sponsorship available for this contributor and family right now? Any
  * refusal is the neutral one, so the caller can offer the contributor's own wallet (cash-out)
@@ -363,8 +436,6 @@ export async function handleContributorRelayGet(
   }
 }
 
-const PENDING_BODY = { error: "sponsored_relay_pending" } as const;
-
 /** Admits one contributor-signed transaction, adds the Gas Tank signature and submits it. */
 export async function handleContributorRelayPost(
   request: Request,
@@ -404,6 +475,7 @@ export async function handleContributorRelayPost(
       ? await deriveUnwrapExpectation(policy.config, ownerAddress)
       : undefined;
     let actions: ReadonlySet<ContributorSponsoredAction> = new Set();
+    let proofCreations: ReturnType<typeof listContributorProofAccountCreations> = [];
     const since = new Date(Date.now() - idempotencyWindowMs);
     const inspected = await inspectSponsoredConfidentialSetupTransaction({
       transactionBase64: parsed.data.transactionBase64,
@@ -427,6 +499,11 @@ export async function handleContributorRelayPost(
           unwrap
         });
         actions = checked.actions;
+        // The temporary accounts this transaction makes the Gas Tank fund. Only cash-out keeps
+        // them across transactions; the close family creates and closes its own atomically.
+        proofCreations = family === "contributor_cash_out"
+          ? listContributorProofAccountCreations(message, policy.gasTank.address)
+          : [];
         return { reservedRentLamports: checked.reservedRentLamports };
       }
     });
@@ -440,6 +517,15 @@ export async function handleContributorRelayPost(
       .update(inspected.messageBytes)
       .digest("hex");
     const idempotencyKey = `${FAMILY_SETTINGS[family].idempotencyPrefix}:${digest}`;
+    // When the relay observes a step reach its final state, the parent cash-out is settled from
+    // chain evidence too: the withdrawal's outcome, the proof accounts and any refund to credit.
+    // This only speeds up what the scheduled reconciler would do; it never changes the response.
+    const settleParent = () => settleCashOutParent(context.db, {
+      family,
+      workspaceId,
+      ownerAddress,
+      operationKey: parsed.data.operationKey ?? null
+    });
     const existing = await getWorkspaceGasTankOperationByIdempotencyKey(
       context.db, workspaceId, idempotencyKey
     );
@@ -453,9 +539,11 @@ export async function handleContributorRelayPost(
       }, { status: 409 });
     }
     if (existing?.status === "finalized" && existing.transactionSignature) {
+      await settleParent();
       return NextResponse.json({ signature: existing.transactionSignature, status: "finalized" });
     }
     if (existing?.status === "failed" && existing.failureCode === "finalized_chain_failure") {
+      await settleParent();
       return NextResponse.json({ error: "sponsored_relay_transaction_failed" }, { status: 409 });
     }
     if (existing?.status === "prepared" && existing.transactionSignature) {
@@ -470,6 +558,7 @@ export async function handleContributorRelayPost(
           feeLamports: existing.feeLamports,
           expectedUpdatedAt: existing.updatedAt
         });
+        await settleParent();
         return NextResponse.json({ signature: existing.transactionSignature, status: "finalized" });
       }
       if (status?.confirmationStatus === "finalized" && status.err !== null) {
@@ -480,6 +569,7 @@ export async function handleContributorRelayPost(
           failureCode: "finalized_chain_failure",
           expectedUpdatedAt: existing.updatedAt
         });
+        await settleParent();
         return failed
           ? NextResponse.json({ error: "sponsored_relay_transaction_failed" }, { status: 409 })
           : NextResponse.json({ signature: existing.transactionSignature, status: "pending", ...PENDING_BODY }, { status: 202 });
@@ -501,9 +591,11 @@ export async function handleContributorRelayPost(
             expectedUpdatedAt: existing.updatedAt
           });
           if (updated && finalResult.error === null) {
+            await settleParent();
             return NextResponse.json({ signature: existing.transactionSignature, status: "finalized" });
           }
           if (updated && finalResult.error !== null) {
+            await settleParent();
             return NextResponse.json({ error: "sponsored_relay_transaction_failed" }, { status: 409 });
           }
         }
@@ -557,6 +649,29 @@ export async function handleContributorRelayPost(
       rentLamports: inspected.reservedRentLamports,
       balanceLamports: BigInt(policy.gasTank.balanceLamports)
     });
+    // The Gas Tank funds a contributor's Circle-USDC account at most once: the contributor owns it
+    // and can close it and keep its rent. An earlier sponsored creation that may still land means
+    // wait, and one that already finalized means this creation is the contributor's own to fund.
+    // Both are refused here, before anything is reserved or signed.
+    if (actions.has("create_destination_account")) {
+      const earlier = await findSponsoredCircleAccountCreation(context.db, workspaceId, ownerAddress);
+      if (earlier === "in_flight") return NextResponse.json(PENDING_BODY, { status: 409 });
+      if (earlier === "paid") return sponsorshipUnavailable();
+    }
+    // A cash-out step that funds proof accounts or moves the withdrawal belongs to a durable
+    // parent operation. Refused here, before anything is reserved or signed.
+    const cashOutFacts = {
+      workspaceId,
+      ownerAddress,
+      operationKey: parsed.data.operationKey ?? null,
+      gasTankAddress: policy.gasTank.address,
+      creations: proofCreations,
+      withdraw: actions.has("withdraw")
+    };
+    const admission = await checkCashOutAdmission(context.db, cashOutFacts);
+    if (admission.status === "refused") {
+      return cashOutRefusalResponse(admission.code);
+    }
 
     const reservedRentLamports = String(inspected.reservedRentLamports);
     const operationData = {
@@ -599,6 +714,12 @@ export async function handleContributorRelayPost(
         recentBlockhash: inspected.recentBlockhash
       });
     }
+    // Every proof account the Gas Tank is about to fund is recorded, with its payer, owner
+    // program, close authority and refund destination, before the Gas Tank signs.
+    const cashOut: CashOutRegistration | null = await registerCashOutTransaction(context.db, {
+      ...cashOutFacts,
+      recentBlockhash: inspected.recentBlockhash
+    });
     const submitted = await withWorkspaceGasTankKey(
       context.db,
       workspaceId,
@@ -610,6 +731,14 @@ export async function handleContributorRelayPost(
         onSigned: async (signature) => {
           if (archiveReservation) {
             await bindArchiveSponsorSignature(context.db, archiveReservation, signature);
+          }
+          if (cashOut) {
+            await bindCashOutTransactionSignature(context.db, {
+              workspaceId,
+              registration: cashOut,
+              signature,
+              recentBlockhash: inspected.recentBlockhash
+            });
           }
         }
       })
@@ -635,7 +764,9 @@ export async function handleContributorRelayPost(
           workspaceId: (await params).workspaceId,
           operationId: operation.id,
           status: "failed",
-          failureCode: error instanceof GasTankSponsorshipPolicyError || error instanceof ArchiveSponsorBudgetError
+          failureCode: error instanceof GasTankSponsorshipPolicyError ||
+            error instanceof ArchiveSponsorBudgetError ||
+            error instanceof CashOutAdmissionError
             ? error.code
             : "sponsored_relay_failed",
           expectedUpdatedAt: operation.updatedAt
@@ -650,6 +781,9 @@ export async function handleContributorRelayPost(
       // Gas Tank signs, so nothing was sent; the contributor gets the neutral answer.
       logServerFailure("sponsored_contributor_relay_archive_budget_refused", error);
       return sponsorshipUnavailable();
+    }
+    if (error instanceof CashOutAdmissionError) {
+      return cashOutRefusalResponse(error.code);
     }
     if (error instanceof GasTankSponsorshipPolicyError && error.code === "gas_tank_insufficient_balance") {
       return sponsorshipUnavailable();

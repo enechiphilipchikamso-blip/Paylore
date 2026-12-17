@@ -47,7 +47,7 @@ describe("automatic contributor association cleanup", () => {
   it("removes only the association and records the non-close disposition after 365 days with settled obligations", async () => {
     const now = new Date("2026-10-22T12:00:00.000Z");
     const db = fakeDatabase([
-      [{ id: "contributor-a", displayName: "Ada", identityWalletAddress: "contributor-wallet", lifecycle: "active" }],
+      [{ id: "contributor-a", displayName: "Ada", lifecycle: "active" }],
       [{ closedAt: new Date(now.getTime() - 366 * 24 * 60 * 60 * 1000) }],
       [],
       [{ userId: "admin-user" }],
@@ -68,6 +68,8 @@ describe("automatic contributor association cleanup", () => {
     expect(notifications).toHaveLength(2);
     expect(notifications).toContainEqual(expect.objectContaining({
       recipientKey: "contributor-user",
+      contributorId: "contributor-a",
+      audience: "contributor_self",
       title: "Workspace association removed",
       body: "Workspace access has been removed after the retention period. Your confidential account has not been closed by Paylore."
     }));
@@ -96,10 +98,28 @@ describe("automatic contributor association cleanup", () => {
     expect(db.tx.update).toHaveBeenCalledTimes(1);
   });
 
+  it("removes the association without a contributor notice or a membership change when nobody holds it", async () => {
+    const now = new Date("2026-10-22T12:00:00.000Z");
+    const db = fakeDatabase([
+      [{ id: "contributor-a", displayName: "Ada", lifecycle: "active" }],
+      [{ closedAt: new Date(now.getTime() - 366 * 24 * 60 * 60 * 1000) }],
+      [],
+      [{ userId: "admin-user" }],
+      []
+    ]);
+    await expect(cleanupEligibleContributorAssociations(db.db, now)).resolves.toEqual({ removed: 1, deferred: 0 });
+    const inserts = db.mutations
+      .filter((entry) => entry.method === "insert")
+      .flatMap((entry) => Array.isArray(entry.value) ? entry.value : [entry.value]) as Record<string, unknown>[];
+    expect(inserts.filter((value) => value.audience === "contributor_self")).toEqual([]);
+    expect(inserts).toContainEqual(expect.objectContaining({ recipientKey: "admin-user" }));
+    expect(db.tx.delete).not.toHaveBeenCalled();
+  });
+
   it("defers association cleanup while a qualifying allocation remains open", async () => {
     const now = new Date("2026-10-22T12:00:00.000Z");
     const db = fakeDatabase([
-      [{ id: "contributor-a", displayName: "Ada", identityWalletAddress: "contributor-wallet", lifecycle: "active" }],
+      [{ id: "contributor-a", displayName: "Ada", lifecycle: "active" }],
       [{ closedAt: new Date(now.getTime() - 366 * 24 * 60 * 60 * 1000) }],
       [{ id: "allocation-a" }],
       [{ userId: "admin-user" }],
@@ -125,6 +145,8 @@ describe("automatic contributor association cleanup", () => {
     }));
     expect(inserts).toContainEqual(expect.objectContaining({
       recipientKey: "contributor-user",
+      contributorId: "contributor-a",
+      audience: "contributor_self",
       eventKey: expect.stringMatching(/^contributor-association-cleanup-deferred:contributor-a:/),
       title: "Workspace association cleanup delayed",
       body: "Your workspace association remains active while qualifying compensation obligations are unresolved. Your confidential account has not been closed or changed."

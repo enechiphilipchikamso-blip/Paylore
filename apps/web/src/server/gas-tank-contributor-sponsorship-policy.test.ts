@@ -3,11 +3,14 @@ import { getAddressEncoder, address } from "@solana/kit";
 import { ASSOCIATED_TOKEN_PROGRAM_ADDRESS } from "@solana-program/token-2022";
 import {
   assertAllowedContributorSponsoredMessage,
+  listContributorProofAccountCreations,
+  MAX_SPONSORED_CIRCLE_TOKEN_ACCOUNT_RENT_LAMPORTS,
   type ContributorSponsoredFamily,
   type ContributorUnwrapExpectation
 } from "./gas-tank-contributor-sponsorship-policy";
 import {
   assertAllowedConfidentialAccountSetupMessage,
+  assertSponsoredCost,
   MAX_SPONSORED_TRANSACTION_BYTES,
   type DecodedSetupMessage
 } from "./gas-tank-sponsorship-policy";
@@ -176,18 +179,147 @@ describe("real SDK plans through the sponsorship allowlists", () => {
       ]);
     });
 
-    it("accepts the sponsored Circle USDC unwrap and leaves the Gas Tank out of every instruction", async () => {
+    it("accepts the sponsored unwrap that creates a missing Circle USDC account, funded by the Gas Tank", async () => {
       const fixture = await buildUnwrapFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
       expect(fixture.transactions).toHaveLength(1);
       const transaction = fixture.transactions[0]!;
       expect(transaction.wireBytes).toBeLessThanOrEqual(MAX_SPONSORED_TRANSACTION_BYTES);
       const verdict = check("contributor_cash_out", fixture.context, transaction, fixture.expectation);
       expect([...verdict.actions].sort()).toEqual(["create_destination_account", "unwrap"]);
-      expect(verdict.reservedRentLamports).toBe(0n);
+      // The account's rent is a permanent cost, reserved in full next to the network fee.
+      expect(verdict.reservedRentLamports).toBe(MAX_SPONSORED_CIRCLE_TOKEN_ACCOUNT_RENT_LAMPORTS);
+      // The Gas Tank is in exactly one instruction: as the funder of that account. It is in no
+      // unwrap instruction, so it is never a token authority, source or destination of any value.
       const gasTankIndex = 0;
+      const touching = transaction.message.instructions.filter((instruction) =>
+        (instruction.accountIndices ?? []).includes(gasTankIndex)
+      );
+      expect(touching).toHaveLength(1);
+      expect(transaction.message.staticAccounts[touching[0]!.programAddressIndex])
+        .toBe(String(ASSOCIATED_TOKEN_PROGRAM_ADDRESS));
+      expect(touching[0]!.accountIndices![0]).toBe(gasTankIndex);
+      // A single signature covers both roles: the Gas Tank is the fee payer and the funder.
+      expect(transaction.message.header.numSignerAccounts).toBe(2);
+    });
+
+    it("accepts an unwrap into a Circle USDC account that already exists and puts no rent at stake", async () => {
+      const fixture = await buildUnwrapFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO, 1_000_000n, {
+        createDestinationAccount: false
+      });
+      const transaction = fixture.transactions[0]!;
+      const verdict = check("contributor_cash_out", fixture.context, transaction, fixture.expectation);
+      expect([...verdict.actions]).toEqual(["unwrap"]);
+      expect(verdict.reservedRentLamports).toBe(0n);
       for (const instruction of transaction.message.instructions) {
-        expect(instruction.accountIndices ?? []).not.toContain(gasTankIndex);
+        expect(instruction.accountIndices ?? []).not.toContain(0);
       }
+      expect(indexOfInstruction(transaction, String(ASSOCIATED_TOKEN_PROGRAM_ADDRESS))).toBe(-1);
+    });
+
+    it("never lets the contributor pay the rent of a transaction the Gas Tank is sponsoring", async () => {
+      // The retired shape: the Gas Tank pays the fee while the contributor funds the account.
+      const fixture = await buildUnwrapFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO, 1_000_000n, {
+        destinationAccountFunder: "owner"
+      });
+      expect(() => check("contributor_cash_out", fixture.context, fixture.transactions[0]!, fixture.expectation))
+        .toThrow("sponsored_associated_account_denied");
+    });
+
+    it("does not enter the Circle USDC account's rent in the temporary proof-account ledger", async () => {
+      const fixture = await buildUnwrapFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+      const transaction = fixture.transactions[0]!;
+      expect(listContributorProofAccountCreations(transaction.message, fixture.context.gasTank.address as string))
+        .toEqual([]);
+    });
+
+    it("covers the network fee and the account rent in the cost check, and refuses when only the fee is covered", async () => {
+      const fixture = await buildUnwrapFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+      const transaction = fixture.transactions[0]!;
+      const verdict = check("contributor_cash_out", fixture.context, transaction, fixture.expectation);
+      const feeLamports = 5_000n;
+      const cost = (balanceLamports: bigint) => assertSponsoredCost({
+        transactionBytes: transaction.wireBytes,
+        feeLamports,
+        rentLamports: verdict.reservedRentLamports,
+        balanceLamports
+      });
+      // A Gas Tank that holds the fee and a margin but not the rent is refused before anything is signed.
+      expect(() => cost(feeLamports + 1_000_000n)).toThrow("gas_tank_insufficient_balance");
+      // One that holds both is accepted.
+      expect(() => cost(feeLamports + MAX_SPONSORED_CIRCLE_TOKEN_ACCOUNT_RENT_LAMPORTS + 1_000_000n)).not.toThrow();
+    });
+
+    it.each([
+      ["funded by an account other than the Gas Tank", (message: Parameters<Parameters<typeof mutate>[1]>[0], ata: number, other: number) => {
+        message.instructions[ata]!.accountIndices![0] = other;
+      }],
+      ["of an account other than the contributor's Circle USDC account", (message: Parameters<Parameters<typeof mutate>[1]>[0], ata: number, other: number) => {
+        message.instructions[ata]!.accountIndices![1] = other;
+      }],
+      ["for an owner other than the contributor", (message: Parameters<Parameters<typeof mutate>[1]>[0], ata: number, other: number) => {
+        message.instructions[ata]!.accountIndices![2] = other;
+      }],
+      ["for a mint other than Circle USDC", (message: Parameters<Parameters<typeof mutate>[1]>[0], ata: number, other: number) => {
+        message.instructions[ata]!.accountIndices![3] = other;
+      }],
+      ["under a token program other than the classic one", (message: Parameters<Parameters<typeof mutate>[1]>[0], ata: number, other: number) => {
+        message.instructions[ata]!.accountIndices![5] = other;
+      }]
+    ])("refuses the account creation %s", async (_name, edit) => {
+      const fixture = await buildUnwrapFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+      const transaction = fixture.transactions[0]!;
+      const ata = indexOfInstruction(transaction, String(ASSOCIATED_TOKEN_PROGRAM_ADDRESS));
+      // Any other account the message already holds: the contributor's wrapped token account.
+      const other = transaction.message.staticAccounts.indexOf(fixture.context.token as string);
+      expect(other).toBeGreaterThan(0);
+      const altered = mutate(transaction, (message) => edit(message, ata, other));
+      expect(() => check("contributor_cash_out", fixture.context, altered, fixture.expectation))
+        .toThrow("sponsored_associated_account_denied");
+    });
+
+    it("refuses a plain Create, which would fail on an existing account, instead of the idempotent one", async () => {
+      const fixture = await buildUnwrapFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+      const transaction = fixture.transactions[0]!;
+      const ata = indexOfInstruction(transaction, String(ASSOCIATED_TOKEN_PROGRAM_ADDRESS));
+      const plain = mutate(transaction, (message) => {
+        message.instructions[ata]!.data = Uint8Array.from([0]);
+      });
+      expect(() => check("contributor_cash_out", fixture.context, plain, fixture.expectation))
+        .toThrow("sponsored_associated_account_denied");
+    });
+
+    it("pays for the account once per transaction: a second creation is refused", async () => {
+      const fixture = await buildUnwrapFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+      const transaction = fixture.transactions[0]!;
+      const ata = indexOfInstruction(transaction, String(ASSOCIATED_TOKEN_PROGRAM_ADDRESS));
+      const doubled = mutate(transaction, (message) => {
+        const copy = message.instructions[ata]!;
+        message.instructions.splice(ata + 1, 0, {
+          programAddressIndex: copy.programAddressIndex,
+          accountIndices: [...copy.accountIndices!],
+          data: Uint8Array.from(copy.data!)
+        });
+      });
+      expect(() => check("contributor_cash_out", fixture.context, doubled, fixture.expectation))
+        .toThrow("sponsored_associated_account_denied");
+    });
+
+    it("pays for the account only as part of an unwrap into it, never as a transaction of its own", async () => {
+      const fixture = await buildUnwrapFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+      const transaction = fixture.transactions[0]!;
+      const unwrapIndex = indexOfInstruction(transaction, fixture.expectation.tokenWrapProgramAddress as string);
+      expect(unwrapIndex).toBeGreaterThanOrEqual(0);
+      const createOnly = mutate(transaction, (message) => {
+        message.instructions.splice(unwrapIndex, 1);
+      });
+      expect(() => check("contributor_cash_out", fixture.context, createOnly, fixture.expectation))
+        .toThrow("sponsored_associated_account_denied");
+    });
+
+    it("does not sponsor creating the account in the CloseAccount family", async () => {
+      const fixture = await buildUnwrapFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+      expect(() => check("confidential_account_close", fixture.context, fixture.transactions[0]!, fixture.expectation))
+        .toThrow();
     });
 
     it("rejects an unwrap when the Token Wrap path is not configured", async () => {
@@ -206,17 +338,6 @@ describe("real SDK plans through the sponsorship allowlists", () => {
       };
       expect(() => check("contributor_cash_out", fixture.context, fixture.transactions[0]!, wrongDestination))
         .toThrow("sponsored_unwrap_instruction_denied");
-    });
-
-    it("rejects creating the destination account at the Gas Tank's expense", async () => {
-      const fixture = await buildUnwrapFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
-      const transaction = fixture.transactions[0]!;
-      const target = indexOfInstruction(transaction, String(ASSOCIATED_TOKEN_PROGRAM_ADDRESS));
-      const gasTankFunds = mutate(transaction, (message) => {
-        message.instructions[target]!.accountIndices![0] = 0;
-      });
-      expect(() => check("contributor_cash_out", fixture.context, gasTankFunds, fixture.expectation))
-        .toThrow("sponsored_associated_account_denied");
     });
 
     it("rejects a withdrawal whose instruction offsets would read a proof from a sibling instruction", async () => {

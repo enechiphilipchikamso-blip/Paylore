@@ -3,7 +3,9 @@ import {
   CASH_OUT_OWN_WALLET_FALLBACK_MESSAGE,
   CONTRIBUTOR_SPONSORSHIP_UNAVAILABLE_MESSAGE,
   describeContributorSponsoredError,
-  isNeutralSponsorshipCode
+  describeOffboardingCloseFailure,
+  isNeutralSponsorshipCode,
+  UNWRAP_OWN_WALLET_FALLBACK_MESSAGE
 } from "./gas-tank-error-messages";
 
 describe("contributor-facing claim verification errors", () => {
@@ -21,6 +23,12 @@ describe("contributor-facing sponsorship availability", () => {
     );
     expect(CASH_OUT_OWN_WALLET_FALLBACK_MESSAGE).toBe(
       "Workspace sponsorship is unavailable or has insufficient SOL. You can pay the network fee with your connected wallet to continue."
+    );
+  });
+
+  it("tells a contributor who may have to create their Circle USDC account that the own wallet pays the fee and that rent", () => {
+    expect(UNWRAP_OWN_WALLET_FALLBACK_MESSAGE).toBe(
+      "Workspace sponsorship is unavailable or has insufficient SOL. You can pay with your connected wallet to continue: it pays the network fee and, if your Circle USDC token account does not exist yet, the one-time rent (about 0.002 SOL) to create it."
     );
   });
 
@@ -56,8 +64,7 @@ describe("contributor sponsored relay outcomes", () => {
     "sponsored_relay_transaction_failed",
     "sponsored_relay_unavailable",
     "invalid_sponsorship_request",
-    "confidential_account_close_not_eligible",
-    "confidential_account_close_not_sponsored"
+    "confidential_account_close_not_eligible"
   ])("describes %s specifically and reveals no workspace administration state", (code) => {
     const text = describeContributorSponsoredError(code, 409);
     expect(text).not.toContain("reference:");
@@ -93,5 +100,25 @@ describe("contributor sponsored relay outcomes", () => {
     ]) {
       expect(isNeutralSponsorshipCode(code), String(code)).toBe(false);
     }
+  });
+});
+
+describe("contributor-facing offboarding close reconciliation messages", () => {
+  it.each([
+    "confidential_account_close_reconciliation_pending",
+    "confidential_account_close_not_final",
+    "confidential_account_close_manual_review",
+    "confidential_account_close_mismatch"
+  ])("describes %s, says nothing was changed and reveals no workspace administration state", (code) => {
+    const text = describeOffboardingCloseFailure(code);
+    expect(text).toBeTruthy();
+    expect(text).toContain("Nothing was changed.");
+    expect(text).not.toMatch(/subscription|renew|archive|gas tank|paid-through|balance|sponsor/i);
+  });
+
+  it("only speaks for the account-closure codes", () => {
+    expect(describeOffboardingCloseFailure("outstanding_compensation_obligation")).toBeNull();
+    expect(describeOffboardingCloseFailure("confidential_account_close_not_sponsored")).toBeNull();
+    expect(describeOffboardingCloseFailure(undefined)).toBeNull();
   });
 });

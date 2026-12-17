@@ -641,6 +641,18 @@ export const contributors =
       adminNote:
         text("admin_note"),
 
+      // The internal user this association belongs to. It is written once, when the
+      // invited wallet authenticates and accepts the invitation, and is what every
+      // notice addressed to the contributor is routed through. The wallet address
+      // proves who is signing in; it is never used to look a recipient up.
+      // Null until the invitation is accepted.
+      userId:
+        uuid("user_id")
+          .references(
+            () => users.id,
+            { onDelete: "set null" }
+          ),
+
       createdAt:
         timestamp("created_at", {
           withTimezone: true
@@ -664,7 +676,14 @@ export const contributors =
       ),
       index(
         "contributors_workspace_lifecycle_idx"
-      ).on(table.workspaceId, table.lifecycle)
+      ).on(table.workspaceId, table.lifecycle),
+      // One user holds at most one association per workspace, matching the
+      // one-membership-per-workspace rule.
+      uniqueIndex(
+        "contributors_workspace_user_uq"
+      )
+        .on(table.workspaceId, table.userId)
+        .where(sql`${table.userId} is not null`)
     ]
   );
 
@@ -892,6 +911,17 @@ export const gasTankArchiveBudgets =
         "archive_sponsor_budget_cap_lamports"
       ).notNull(),
       snapshot: jsonb("snapshot").notNull().default({}),
+      // Temporary proof-account rent that was still locked in verified Gas-Tank-controlled
+      // accounts at the paid-through cutoff. It is part of the cap but not spendable until the
+      // account is closed and the refund is credited (gas_tank_archive_budget_credits).
+      lockedRentAtCutoffLamports: text("locked_rent_at_cutoff_lamports")
+        .notNull()
+        .default("0"),
+      // 1 = legacy rows frozen from the then-current balance (reduce-only until reconstructed);
+      // 2 = reconstructed as of the paid-through cutoff.
+      reconstructionVersion: integer("reconstruction_version")
+        .notNull()
+        .default(1),
       frozenAt: timestamp("frozen_at", { withTimezone: true })
         .notNull()
         .defaultNow()
@@ -904,6 +934,10 @@ export const gasTankArchiveBudgets =
       check(
         "gas_tank_archive_budgets_cap_digits",
         sql`${table.archiveSponsorBudgetCapLamports} ~ '^[0-9]+$'`
+      ),
+      check(
+        "gas_tank_archive_budgets_locked_rent_digits",
+        sql`${table.lockedRentAtCutoffLamports} ~ '^[0-9]+$'`
       )
     ]
   );
@@ -949,6 +983,184 @@ export const gasTankArchiveBudgetEntries =
       index("gas_tank_archive_budget_entries_status_idx").on(
         table.budgetId,
         table.status
+      )
+    ]
+  );
+
+// Parent record of one contributor cash-out. It is written before the first sponsored
+// proof account exists, so a crash or timeout at any later step leaves a durable record that
+// the cleanup worker continues (cleanup is a sub-step of cash-out, never a fifth sponsored
+// family). Settlement and cleanup are tracked independently: a finalized withdrawal is a
+// completed cash-out even while its cleanup is still pending.
+export const gasTankCashOutOperations =
+  pgTable(
+    "gas_tank_cash_out_operations",
+    {
+      id: uuid("id").defaultRandom().primaryKey(),
+      workspaceId: uuid("workspace_id")
+        .notNull()
+        .references(() => workspaces.id, { onDelete: "cascade" }),
+      ownerAddress: text("owner_address").notNull(),
+      operationKey: text("operation_key").notNull(),
+      settlementState: text("settlement_state").notNull().default("PREPARED"),
+      cleanupState: text("cleanup_state").notNull().default("NOT_REQUIRED"),
+      withdrawSignature: text("withdraw_signature"),
+      withdrawBlockhash: text("withdraw_blockhash"),
+      cleanupAttempts: integer("cleanup_attempts").notNull().default(0),
+      nextCleanupAt: timestamp("next_cleanup_at", { withTimezone: true }),
+      lastCleanupError: text("last_cleanup_error"),
+      settledAt: timestamp("settled_at", { withTimezone: true }),
+      createdAt: timestamp("created_at", { withTimezone: true })
+        .notNull()
+        .defaultNow(),
+      updatedAt: timestamp("updated_at", { withTimezone: true })
+        .notNull()
+        .defaultNow()
+    },
+    (table) => [
+      uniqueIndex("gas_tank_cash_out_operations_owner_key_uq").on(
+        table.workspaceId,
+        table.ownerAddress,
+        table.operationKey
+      ),
+      index("gas_tank_cash_out_operations_cleanup_idx").on(
+        table.cleanupState,
+        table.nextCleanupAt
+      )
+    ]
+  );
+
+// Subledger of every temporary proof-context and proof-record account the Gas Tank funded.
+// It is the only source for locked-rent accounting and for credits back to the Archive budget,
+// and it binds each account to its parent operation, authority and refund destination.
+export const gasTankProofAccounts =
+  pgTable(
+    "gas_tank_proof_accounts",
+    {
+      id: uuid("id").defaultRandom().primaryKey(),
+      workspaceId: uuid("workspace_id")
+        .notNull()
+        .references(() => workspaces.id, { onDelete: "cascade" }),
+      parentOperationId: uuid("parent_operation_id")
+        .references(() => gasTankCashOutOperations.id, { onDelete: "set null" }),
+      address: text("address").notNull(),
+      kind: text("kind").notNull(),
+      payerAddress: text("payer_address").notNull(),
+      ownerProgram: text("owner_program").notNull(),
+      closeAuthority: text("close_authority").notNull(),
+      refundDestination: text("refund_destination").notNull(),
+      // Recorded before the Gas Tank signs, so the signature (and the blockhash that bounds how
+      // long the transaction can still land) is bound a moment later and is null until then.
+      creationSignature: text("creation_signature"),
+      creationBlockhash: text("creation_blockhash"),
+      fundedLamports: text("funded_lamports").notNull(),
+      // creating -> open -> closed. `abandoned`: the creating transaction is proven never to have
+      // landed. `unknown`: chain evidence is incomplete or conflicting, so nothing is credited.
+      state: text("state").notNull().default("creating"),
+      creationBlockTime: timestamp("creation_block_time", { withTimezone: true }),
+      closeSignature: text("close_signature"),
+      closeBlockTime: timestamp("close_block_time", { withTimezone: true }),
+      returnedLamports: text("returned_lamports"),
+      verifiedAt: timestamp("verified_at", { withTimezone: true }),
+      createdAt: timestamp("created_at", { withTimezone: true })
+        .notNull()
+        .defaultNow(),
+      updatedAt: timestamp("updated_at", { withTimezone: true })
+        .notNull()
+        .defaultNow()
+    },
+    (table) => [
+      uniqueIndex("gas_tank_proof_accounts_workspace_address_uq").on(
+        table.workspaceId,
+        table.address
+      ),
+      index("gas_tank_proof_accounts_parent_idx").on(table.parentOperationId),
+      index("gas_tank_proof_accounts_state_idx").on(
+        table.workspaceId,
+        table.state
+      ),
+      check(
+        "gas_tank_proof_accounts_funded_digits",
+        sql`${table.fundedLamports} ~ '^[0-9]+$'`
+      ),
+      check(
+        "gas_tank_proof_accounts_returned_digits",
+        sql`${table.returnedLamports} is null or ${table.returnedLamports} ~ '^[0-9]+$'`
+      )
+    ]
+  );
+
+// One credit per (budget, proof account): the verified refund of Gas-Tank-funded temporary
+// rent returning to the Archive budget. It releases locked or previously spent rent once; it
+// never raises the immutable cap.
+export const gasTankArchiveBudgetCredits =
+  pgTable(
+    "gas_tank_archive_budget_credits",
+    {
+      id: uuid("id").defaultRandom().primaryKey(),
+      budgetId: uuid("budget_id")
+        .notNull()
+        .references(() => gasTankArchiveBudgets.id, { onDelete: "cascade" }),
+      workspaceId: uuid("workspace_id")
+        .notNull()
+        .references(() => workspaces.id, { onDelete: "cascade" }),
+      proofAccountId: uuid("proof_account_id")
+        .notNull()
+        .references(() => gasTankProofAccounts.id, { onDelete: "cascade" }),
+      creditLamports: text("credit_lamports").notNull(),
+      closeSignature: text("close_signature").notNull(),
+      createdAt: timestamp("created_at", { withTimezone: true })
+        .notNull()
+        .defaultNow()
+    },
+    (table) => [
+      uniqueIndex("gas_tank_archive_budget_credits_account_uq").on(
+        table.budgetId,
+        table.proofAccountId
+      ),
+      check(
+        "gas_tank_archive_budget_credits_digits",
+        sql`${table.creditLamports} ~ '^[0-9]+$'`
+      )
+    ]
+  );
+
+// Durable cache of finalized Gas Tank balance observations. A finalized transaction never
+// changes, so each row is evidence that can be reused or audited after RPC history is pruned.
+export const gasTankBalanceCheckpoints =
+  pgTable(
+    "gas_tank_balance_checkpoints",
+    {
+      id: uuid("id").defaultRandom().primaryKey(),
+      workspaceId: uuid("workspace_id")
+        .notNull()
+        .references(() => workspaces.id, { onDelete: "cascade" }),
+      gasTankAddress: text("gas_tank_address").notNull(),
+      signature: text("signature").notNull(),
+      slot: text("slot").notNull(),
+      blockTime: timestamp("block_time", { withTimezone: true }),
+      preLamports: text("pre_lamports").notNull(),
+      postLamports: text("post_lamports").notNull(),
+      feePayer: boolean("fee_payer").notNull().default(false),
+      feeLamports: text("fee_lamports").notNull().default("0"),
+      failed: boolean("failed").notNull().default(false),
+      createdAt: timestamp("created_at", { withTimezone: true })
+        .notNull()
+        .defaultNow()
+    },
+    (table) => [
+      uniqueIndex("gas_tank_balance_checkpoints_signature_uq").on(
+        table.workspaceId,
+        table.gasTankAddress,
+        table.signature
+      ),
+      index("gas_tank_balance_checkpoints_time_idx").on(
+        table.workspaceId,
+        table.blockTime
+      ),
+      check(
+        "gas_tank_balance_checkpoints_digits",
+        sql`${table.preLamports} ~ '^[0-9]+$' and ${table.postLamports} ~ '^[0-9]+$' and ${table.feeLamports} ~ '^[0-9]+$'`
       )
     ]
   );
@@ -1150,10 +1362,25 @@ export const contributorConfidentialAccounts =
         .references(() => workspaces.id, { onDelete: "cascade" }),
       ownerWalletAddress: text("owner_wallet_address").notNull(),
       tokenAccountAddress: text("token_account_address").notNull(),
+      // `closed` is only ever written after finalized close evidence has been verified
+      // (the account is absent on-chain and a finalized CloseAccount by its owner explains why).
       status: text("status").notNull().default("setup_pending"),
       setupTransactionSignature: text("setup_transaction_signature"),
       closeTransactionSignature: text("close_transaction_signature"),
       closedAt: timestamp("closed_at", { withTimezone: true }),
+      // Who paid for the verified close and who received its rent. A close made before
+      // eligible closes became Gas-Tank-only may have been paid by the contributor's own wallet;
+      // that history is accepted and preserved, never re-sponsored or rewritten.
+      closeFeePayerAddress: text("close_fee_payer_address"),
+      closeRentDestinationAddress: text("close_rent_destination_address"),
+      // An account that is gone on-chain but whose close could not be verified yet. It never
+      // completes offboarding: `reconciliation_required` is retryable (provider or index lag,
+      // an incomplete history scan) and `manual_review` is conflicting evidence.
+      closeReconciliationStatus: text("close_reconciliation_status"),
+      closeReconciliationReason: text("close_reconciliation_reason"),
+      closeReconciliationCheckedAt: timestamp("close_reconciliation_checked_at", {
+        withTimezone: true
+      }),
       createdAt: timestamp("created_at", { withTimezone: true })
         .notNull()
         .defaultNow(),
@@ -1168,6 +1395,10 @@ export const contributorConfidentialAccounts =
       index("confidential_accounts_workspace_status_idx").on(
         table.workspaceId,
         table.status
+      ),
+      check(
+        "confidential_accounts_close_reconciliation_status",
+        sql`${table.closeReconciliationStatus} is null or ${table.closeReconciliationStatus} in ('reconciliation_required', 'manual_review')`
       )
     ]
   );
@@ -1346,6 +1577,15 @@ export const workspaceNotifications =
       // (admins and finance/auditors) or contributor_self (the addressed contributor).
       // The default fails closed so an unclassified notice reaches administrators only.
       audience: text("audience").notNull().default("organization_admin"),
+      // Recipient scope. A notice addressed to a contributor records the exact
+      // contributor association it belongs to (always set for `contributor_self`
+      // notices), and a notice about a payroll allocation records that allocation.
+      // Reads check both against the reader again, so a notice never follows a wallet
+      // or a user into a workspace or an allocation that is not theirs.
+      contributorId: uuid("contributor_id")
+        .references(() => contributors.id, { onDelete: "cascade" }),
+      allocationId: uuid("allocation_id")
+        .references(() => payrollAllocations.id, { onDelete: "cascade" }),
       readAt: timestamp("read_at", { withTimezone: true }),
       createdAt: timestamp("created_at", { withTimezone: true })
         .notNull()
@@ -1361,7 +1601,9 @@ export const workspaceNotifications =
         table.recipientKey,
         table.readAt,
         table.createdAt
-      )
+      ),
+      index("workspace_notifications_contributor_idx").on(table.contributorId),
+      index("workspace_notifications_allocation_idx").on(table.allocationId)
     ]
   );
 

@@ -16,8 +16,11 @@ import {
  *
  * Every transaction the relay signs for the Gas Tank must satisfy all of these:
  *  - the Gas Tank is the fee payer and appears only as the funder, authority or
- *    rent destination of temporary proof and record accounts it controls. It is
- *    never a token authority, owner, source or destination of any value;
+ *    rent destination of temporary proof and record accounts it controls, and,
+ *    in a cash-out unwrap, as the one-time funder of the contributor's own
+ *    Circle-USDC associated account (a permanent cost: that rent is never
+ *    returned to it). It is never a token authority, owner, source or
+ *    destination of any value;
  *  - the contributor's own signature is present, carried by exactly one memo;
  *  - every signer is the Gas Tank, the contributor, or an account that this same
  *    transaction creates;
@@ -47,8 +50,8 @@ export type ContributorUnwrapExpectation = {
 };
 
 const SYSTEM_PROGRAM_ADDRESS = "11111111111111111111111111111111";
-const ZK_ELGAMAL_PROOF_PROGRAM_ADDRESS = "ZkE1Gama1Proof11111111111111111111111111111";
-const RECORD_PROGRAM_ADDRESS = "recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5";
+export const ZK_ELGAMAL_PROOF_PROGRAM_ADDRESS = "ZkE1Gama1Proof11111111111111111111111111111";
+export const RECORD_PROGRAM_ADDRESS = "recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5";
 const ASSOCIATED_TOKEN_PROGRAM_ADDRESS = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const CLASSIC_TOKEN_PROGRAM_ADDRESS = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 
@@ -93,6 +96,18 @@ const TEXT = new TextEncoder();
 function rentCeilingForSpace(space: bigint): bigint {
   return (space + 128n) * 6_960n * 2n;
 }
+
+/** A classic SPL Token account: the contributor's Circle-USDC associated account. */
+const CLASSIC_TOKEN_ACCOUNT_SPACE_BYTES = 165n;
+/**
+ * The most rent the Gas Tank may front to create the contributor's Circle-USDC associated account
+ * during an unwrap. Unlike proof-account rent it never comes back: the account belongs to the
+ * contributor, so this is a permanent sponsored account-rent cost. It is counted in full by the
+ * per-transaction cost limit, the Gas Tank balance reservation and the Archive reservation (where
+ * the finalized Gas Tank debit then replaces it), and it is never entered in the proof-rent ledger.
+ */
+export const MAX_SPONSORED_CIRCLE_TOKEN_ACCOUNT_RENT_LAMPORTS =
+  rentCeilingForSpace(CLASSIC_TOKEN_ACCOUNT_SPACE_BYTES);
 
 function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
@@ -143,6 +158,7 @@ export function assertAllowedContributorSponsoredMessage(input: {
   const addressDecoder = getAddressDecoder();
   let memoCount = 0;
   let rentLamports = 0n;
+  let createdDestinationAccounts = 0;
 
   const requireSigner = (index: number, expected: string): boolean =>
     addressAt(index) === expected && roleAt(index).signer;
@@ -342,12 +358,18 @@ export function assertAllowedContributorSponsoredMessage(input: {
 
     if (!closeFamily && input.unwrap && program === ASSOCIATED_TOKEN_PROGRAM_ADDRESS) {
       const unwrap = input.unwrap;
-      // The contributor funds their own Circle USDC account; the Gas Tank pays only the network fee.
+      // A sponsored cash-out pays for the whole of its own steps: when the contributor's Circle-USDC
+      // account is missing the Gas Tank funds it, and the contributor is never charged part of a
+      // transaction the Gas Tank is shown as sponsoring. Only one idempotent creation is allowed, and
+      // only of the exact account the unwrap pays into: the contributor's own associated account for
+      // the approved Circle mint under the classic token program, derived on the server and never
+      // taken from the request. Any other funder, account, owner, mint or program is refused.
       if (
+        createdDestinationAccounts > 0 ||
         !(bytes.length === 1 && bytes[0] === 1) ||
         accounts.length !== 6 ||
-        !requireSigner(accounts[0], ownerAddress) ||
-        !requireWritable(accounts[0], ownerAddress) ||
+        !requireSigner(accounts[0], feePayerAddress) ||
+        !requireWritable(accounts[0], feePayerAddress) ||
         !requireWritable(accounts[1], unwrap.circleTokenAccountAddress) ||
         addressAt(accounts[2]) !== ownerAddress ||
         addressAt(accounts[3]) !== unwrap.circleMintAddress ||
@@ -356,6 +378,8 @@ export function assertAllowedContributorSponsoredMessage(input: {
       ) {
         reject("sponsored_associated_account_denied");
       }
+      createdDestinationAccounts += 1;
+      rentLamports += MAX_SPONSORED_CIRCLE_TOKEN_ACCOUNT_RENT_LAMPORTS;
       actions.add("create_destination_account");
       continue;
     }
@@ -382,6 +406,11 @@ export function assertAllowedContributorSponsoredMessage(input: {
 
   if (memoCount !== 1) reject("sponsored_memo_instruction_denied");
   if (actions.size === 0) reject("sponsored_instruction_missing");
+  // The Gas Tank pays for the Circle-USDC account only as part of an actual unwrap into it, never
+  // as a transaction of its own.
+  if (actions.has("create_destination_account") && !actions.has("unwrap")) {
+    reject("sponsored_associated_account_denied");
+  }
   for (let index = 0; index < message.header.numSignerAccounts; index += 1) {
     const signer = addressAt(index);
     if (signer !== feePayerAddress && signer !== ownerAddress && !(signer && created.has(signer))) {
@@ -405,4 +434,43 @@ function isConfidentialWithdraw(bytes: Uint8Array): boolean {
     return false;
   }
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(2, true) > 0n;
+}
+
+export type ContributorProofAccountCreation = {
+  address: string;
+  kind: "zk_context_state" | "record";
+  ownerProgram: string;
+  lamports: bigint;
+};
+
+/**
+ * The temporary proof and record accounts a transaction funds from the Gas Tank, in message order.
+ * Only call it on a message that already passed {@link assertAllowedContributorSponsoredMessage}:
+ * the allowlist is what guarantees these are the only accounts the Gas Tank can fund, that the
+ * Gas Tank is their authority and that their rent returns to it.
+ */
+export function listContributorProofAccountCreations(
+  message: DecodedSetupMessage,
+  feePayerAddress: string
+): ContributorProofAccountCreation[] {
+  const addressDecoder = getAddressDecoder();
+  const created: ContributorProofAccountCreation[] = [];
+  for (const instruction of message.instructions) {
+    if (message.staticAccounts[instruction.programAddressIndex] !== SYSTEM_PROGRAM_ADDRESS) continue;
+    const bytes = instruction.data;
+    const accounts = instruction.accountIndices ?? [];
+    if (!(bytes instanceof Uint8Array) || bytes.length !== 52 || accounts.length !== 2) continue;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (view.getUint32(0, true) !== 0) continue;
+    if (message.staticAccounts[accounts[0]!] !== feePayerAddress) continue;
+    const account = message.staticAccounts[accounts[1]!];
+    const ownerProgram = addressDecoder.decode(bytes.subarray(20, 52));
+    if (!account) continue;
+    if (ownerProgram === ZK_ELGAMAL_PROOF_PROGRAM_ADDRESS) {
+      created.push({ address: account, kind: "zk_context_state", ownerProgram, lamports: view.getBigUint64(4, true) });
+    } else if (ownerProgram === RECORD_PROGRAM_ADDRESS) {
+      created.push({ address: account, kind: "record", ownerProgram, lamports: view.getBigUint64(4, true) });
+    }
+  }
+  return created;
 }

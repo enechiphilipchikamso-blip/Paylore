@@ -7,6 +7,11 @@ import {
   findAuthenticatedWallet,
   WALLET_RECONNECT_REQUIRED
 } from "./authenticated-wallet";
+import {
+  describeUnresolvedCashOut,
+  proofRentStillToReturn,
+  type UnresolvedCashOutView
+} from "./gas-tank-cash-out-cleanup-view";
 import { describeGasTankError } from "./gas-tank-error-messages";
 import {
   createGasTankFundingTransaction,
@@ -177,6 +182,10 @@ export type ArchiveBudgetView =
       reservedLamports: string;
       settledLamports: string;
       remainingLamports: string;
+      /** Rent the budget counted as locked in temporary proof accounts at the paid-through time. */
+      lockedRentLamports?: string;
+      /** Part of that rent that verified account closures have already returned to the budget. */
+      creditedLamports?: string;
     };
 
 export type UnsolicitedInboundView = {
@@ -230,6 +239,15 @@ function ArchiveGasTankPanel({
               <dt>Spent on network fees and rent</dt>
               <dd>{formatSol(budget.settledLamports)} SOL</dd>
             </div>
+            {proofRentStillToReturn(budget.lockedRentLamports, budget.creditedLamports) > 0n ? (
+              <div>
+                <dt>Held in temporary proof accounts</dt>
+                <dd>
+                  {formatSol(proofRentStillToReturn(budget.lockedRentLamports, budget.creditedLamports).toString())} SOL,
+                  available again once those accounts are closed
+                </dd>
+              </div>
+            ) : null}
             <div>
               <dt>Frozen at</dt>
               <dd>{new Date(budget.frozenAt).toLocaleString()}</dd>
@@ -280,6 +298,38 @@ function ArchiveGasTankPanel({
   );
 }
 
+/**
+ * Administrator-only status of cash-outs whose temporary proof accounts are not closed yet. A
+ * completed cash-out is reported as completed: pending cleanup never makes it a failure and never
+ * invites a second cash-out.
+ */
+function CashOutCleanupPanel({ operations }: { operations: UnresolvedCashOutView[] }) {
+  return (
+    <section className="reserve-summary" aria-labelledby="gas-tank-cash-out-cleanup-heading">
+      <h3 id="gas-tank-cash-out-cleanup-heading">Cash-outs with unfinished cleanup</h3>
+      <p>
+        Contributor cash-outs briefly use temporary proof accounts that the Gas Tank
+        pays for. Paylore closes them automatically and the rent returns to the Gas
+        Tank. A cash-out that already completed is never repeated while this runs.
+      </p>
+      <ul>
+        {operations.map((operation) => {
+          const line = describeUnresolvedCashOut(operation);
+          return (
+            <li key={operation.id} data-attention={line.needsAttention ? "true" : undefined}>
+              <strong>Reference {line.reference}</strong>
+              {" · "}
+              {new Date(operation.updatedAt).toLocaleString()}
+              <br />
+              {line.settlement} {line.cleanup}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 export function GasTankActions({
   workspaceId,
   walletAddress,
@@ -288,6 +338,7 @@ export function GasTankActions({
   archive = false,
   archiveBudget = null,
   unsolicitedInbound = [],
+  unresolvedCashOuts = [],
   latestFunding,
   operations,
   sponsorshipWindow = null
@@ -307,6 +358,8 @@ export function GasTankActions({
   archive?: boolean;
   archiveBudget?: ArchiveBudgetView | null;
   unsolicitedInbound?: UnsolicitedInboundView[];
+  /** Cash-outs that are not settled or whose proof-account cleanup is unfinished (Administrator view). */
+  unresolvedCashOuts?: UnresolvedCashOutView[];
   latestFunding: {
     signature: string;
     amountLamports: string | null;
@@ -884,6 +937,7 @@ export function GasTankActions({
           ) : null}
         </>
       )}
+      {unresolvedCashOuts.length > 0 ? <CashOutCleanupPanel operations={unresolvedCashOuts} /> : null}
       {pendingFunding ? (
         <button
           className="button button--secondary"

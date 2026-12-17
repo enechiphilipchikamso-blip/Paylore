@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   getWorkspaceForUser: vi.fn(),
   getWorkspaceSubscription: vi.fn(),
   listGasTankUnsolicitedInbound: vi.fn(),
+  listUnresolvedGasTankCashOutOperations: vi.fn(),
   readArchiveBudgetOverview: vi.fn(),
   getWorkspaceGasTankSnapshot: vi.fn(),
   initializeWorkspaceGasTank: vi.fn(),
@@ -22,7 +23,8 @@ vi.mock("@paylore/database", () => ({
   getWorkspaceDeletionState: mocks.getWorkspaceDeletionState,
   getWorkspaceForUser: mocks.getWorkspaceForUser,
   getWorkspaceSubscription: mocks.getWorkspaceSubscription,
-  listGasTankUnsolicitedInbound: mocks.listGasTankUnsolicitedInbound
+  listGasTankUnsolicitedInbound: mocks.listGasTankUnsolicitedInbound,
+  listUnresolvedGasTankCashOutOperations: mocks.listUnresolvedGasTankCashOutOperations
 }));
 vi.mock("../../../../../server/archive-sponsor-budget", () => ({
   readArchiveBudgetOverview: mocks.readArchiveBudgetOverview
@@ -79,6 +81,7 @@ describe("workspace Gas Tank API", () => {
     mocks.getWorkspaceDeletionState.mockResolvedValue(null);
     mocks.getWorkspaceSubscription.mockResolvedValue({ status: "active", periodEnd: future });
     mocks.listGasTankUnsolicitedInbound.mockResolvedValue([]);
+    mocks.listUnresolvedGasTankCashOutOperations.mockResolvedValue([]);
     mocks.readArchiveBudgetOverview.mockResolvedValue({ state: "not_archive" });
     mocks.getWorkspaceGasTankSnapshot.mockResolvedValue({
       address: "gas-tank-address",
@@ -283,6 +286,45 @@ describe("workspace Gas Tank API", () => {
       expect(response.status).toBe(409);
       expect(await response.json()).toEqual({ error: "gas_tank_top_up_unavailable_in_archive" });
     });
+  });
+
+  it("reports a completed cash-out with unfinished cleanup as status only, for administrators", async () => {
+    mocks.listUnresolvedGasTankCashOutOperations.mockResolvedValue([
+      {
+        id: "operation-1",
+        settlementState: "WITHDRAW_CONFIRMED",
+        cleanupState: "RETRYABLE_ERROR",
+        cleanupAttempts: 2,
+        createdAt: new Date("2026-10-20T10:00:00.000Z"),
+        updatedAt: new Date("2026-10-20T10:05:00.000Z"),
+        withdrawSignature: "do-not-return",
+        envelope: "do-not-return"
+      }
+    ]);
+    const response = await GET(getRequest(), context);
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(mocks.listUnresolvedGasTankCashOutOperations).toHaveBeenCalledWith({}, "workspace-a");
+    expect(body.unresolvedCashOuts).toEqual([
+      {
+        id: "operation-1",
+        settlementState: "WITHDRAW_CONFIRMED",
+        cleanupState: "RETRYABLE_ERROR",
+        cleanupAttempts: 2,
+        createdAt: "2026-10-20T10:00:00.000Z",
+        updatedAt: "2026-10-20T10:05:00.000Z"
+      }
+    ]);
+    expect(JSON.stringify(body)).not.toContain("do-not-return");
+  });
+
+  it("never lists cash-out cleanup for a member who is not an administrator", async () => {
+    for (const role of ["finance_auditor", "contributor"]) {
+      mocks.getWorkspaceForUser.mockResolvedValue({ role });
+      const response = await GET(getRequest(), context);
+      expect(response.status).toBeGreaterThanOrEqual(403);
+    }
+    expect(mocks.listUnresolvedGasTankCashOutOperations).not.toHaveBeenCalled();
   });
 
   it("does not report an archive budget while the workspace is Active, and funding still works", async () => {

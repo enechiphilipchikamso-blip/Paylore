@@ -281,15 +281,31 @@ export async function buildOwnWalletWithdrawFixture(amount = 1_000_000n) {
   };
 }
 
-/** Sponsored Circle USDC unwrap exactly as `unwrapWrappedUsdcToCircleUsdc` builds it. */
-export async function buildUnwrapFixture(cashOutMemo: string, amount = 1_000_000n) {
+/**
+ * Sponsored Circle USDC unwrap exactly as `unwrapWrappedUsdcToCircleUsdc` builds it: the Gas Tank
+ * funds a missing Circle-USDC account (`createDestinationAccount`, the default) or the plan is the
+ * unwrap alone because the account exists. `destinationAccountFunder: "owner"` builds the retired
+ * shape in which the contributor paid the rent of a Gas-Tank-sponsored transaction.
+ */
+export async function buildUnwrapFixture(
+  cashOutMemo: string,
+  amount = 1_000_000n,
+  options: {
+    createDestinationAccount?: boolean;
+    destinationAccountFunder?: "gas_tank" | "owner";
+  } = {}
+) {
   const context = await createFixtureContext();
   const built = await buildWrappedUsdcUnwrapPlan({
     ownerAddress: context.owner.address,
     wrappedMintAddress: DEVNET_TOKEN_WRAP_EXPECTED.wrappedMintAddress,
     unwrappedMintAddress: DEVNET_TOKEN_WRAP_EXPECTED.unwrappedMintAddress,
     tokenWrapProgramAddress: DEVNET_TOKEN_WRAP_EXPECTED.programAddress,
-    amount
+    amount,
+    createDestinationAccount: options.createDestinationAccount ?? true,
+    destinationAccountFunderAddress: options.destinationAccountFunder === "owner"
+      ? context.owner.address
+      : context.gasTank.address
   });
   const template = await buildWrappedUsdcUnwrapPlan({
     ownerAddress: context.owner.address,

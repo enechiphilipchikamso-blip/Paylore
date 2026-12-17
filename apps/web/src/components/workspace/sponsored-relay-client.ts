@@ -205,6 +205,11 @@ export async function requestSponsorshipPolicy(
 export async function submitSponsoredTransaction(input: {
   relayUrl: string;
   transactionBase64: string;
+  /**
+   * One random key per cash-out plan, sent with every transaction of that plan so the server can
+   * tie the temporary proof accounts and the withdrawal to one durable operation.
+   */
+  operationKey?: string;
   waitForFinality: (signature: string) => Promise<void>;
   fetchImpl?: typeof fetch;
 }): Promise<string> {
@@ -215,7 +220,11 @@ export async function submitSponsoredTransaction(input: {
         method: "POST",
         credentials: "same-origin",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ transactionBase64: input.transactionBase64 })
+        body: JSON.stringify(
+          input.operationKey
+            ? { transactionBase64: input.transactionBase64, operationKey: input.operationKey }
+            : { transactionBase64: input.transactionBase64 }
+        )
       });
     } catch (cause) {
       throw new SponsoredRelayError(
@@ -252,6 +261,13 @@ export async function submitSponsoredTransaction(input: {
     );
   }
   throw failure;
+}
+
+/** A fresh random key for one cash-out plan: 48 hex characters from the platform's secure random source. */
+export function newSponsoredOperationKey(random: Pick<Crypto, "getRandomValues"> = globalThis.crypto): string {
+  const bytes = new Uint8Array(24);
+  random.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 /**

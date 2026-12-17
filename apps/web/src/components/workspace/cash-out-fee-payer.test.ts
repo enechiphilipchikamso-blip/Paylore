@@ -4,10 +4,16 @@ import {
   cashOutSponsorshipUrl,
   confidentialAccountCloseSponsorshipUrl,
   describeCashOutFeePayer,
+  describeUnwrapPaymentBeforeSigning,
+  OWN_WALLET_UNWRAP_FEE_BUFFER_LAMPORTS,
+  ownWalletCanAffordAccountCreation,
+  planUnwrapAccountFunding,
   resolveSponsoredCashOutPayer,
   runCashOutWithFeePayerChoice,
+  type CashOutAccountRent,
   type CashOutPayer
 } from "./cash-out-fee-payer";
+import { UNWRAP_OWN_WALLET_FALLBACK_MESSAGE } from "./gas-tank-error-messages";
 import { SponsoredRelayError } from "./sponsored-relay-client";
 
 const OWN_WALLET_PROMPT =
@@ -136,6 +142,34 @@ describe("runCashOutWithFeePayerChoice", () => {
     expect(attempt).toHaveBeenCalledWith(CONTRIBUTOR_WALLET_PAYER);
   });
 
+  it("says, for an unwrap, that the own wallet pays the network fee and the missing account's rent", async () => {
+    const confirmOwnWallet = vi.fn(() => true);
+    const attempt = vi.fn(async (_payer: CashOutPayer) => "own-signature");
+    await expect(runCashOutWithFeePayerChoice({
+      resolvePayer: async () => null,
+      confirmOwnWallet,
+      attempt,
+      ownWalletMessage: UNWRAP_OWN_WALLET_FALLBACK_MESSAGE
+    })).resolves.toMatchObject({ status: "completed", payer: CONTRIBUTOR_WALLET_PAYER });
+    expect(confirmOwnWallet).toHaveBeenCalledWith(UNWRAP_OWN_WALLET_FALLBACK_MESSAGE);
+    expect(UNWRAP_OWN_WALLET_FALLBACK_MESSAGE).toMatch(/network fee/);
+    expect(UNWRAP_OWN_WALLET_FALLBACK_MESSAGE).toMatch(/rent/);
+    expect(UNWRAP_OWN_WALLET_FALLBACK_MESSAGE).toMatch(/Circle USDC token account/);
+    // Not a reason, only the choice: nothing about the workspace's balance or plan.
+    expect(UNWRAP_OWN_WALLET_FALLBACK_MESSAGE).not.toMatch(/archive|subscription|renew|expired/i);
+  });
+
+  it("submits nothing, and builds nothing, when the contributor declines the unwrap's own-wallet choice", async () => {
+    const attempt = vi.fn(async (_payer: CashOutPayer) => "never");
+    await expect(runCashOutWithFeePayerChoice({
+      resolvePayer: async () => null,
+      confirmOwnWallet: () => false,
+      attempt,
+      ownWalletMessage: UNWRAP_OWN_WALLET_FALLBACK_MESSAGE
+    })).resolves.toEqual({ status: "cancelled" });
+    expect(attempt).not.toHaveBeenCalled();
+  });
+
   it("submits nothing when the contributor cancels the own-wallet choice", async () => {
     const attempt = vi.fn(async (_payer: CashOutPayer) => "never");
     await expect(runCashOutWithFeePayerChoice({
@@ -257,5 +291,117 @@ describe("describeCashOutFeePayer", () => {
       "The network fee was paid by your connected wallet."
     );
     expect(describeCashOutFeePayer(CONTRIBUTOR_WALLET_PAYER)).not.toMatch(/sponsor/i);
+  });
+
+  const created = (payer: CashOutPayer["kind"]): CashOutAccountRent => ({
+    createsDestinationAccount: true,
+    destinationAccountRentPayer: payer
+  });
+  const existing: CashOutAccountRent = { createsDestinationAccount: false, destinationAccountRentPayer: null };
+
+  it("names the account rent only when the transaction created the account", () => {
+    expect(describeCashOutFeePayer(SPONSORED, existing)).toBe("The network fee was sponsored by your workspace.");
+    expect(describeCashOutFeePayer(CONTRIBUTOR_WALLET_PAYER, existing)).toBe(
+      "The network fee was paid by your connected wallet."
+    );
+  });
+
+  it("says the workspace sponsored the account's rent only when the workspace paid for it", () => {
+    expect(describeCashOutFeePayer(SPONSORED, created("workspace_gas_tank"))).toBe(
+      "The network fee and the one-time rent for your Circle USDC token account were sponsored by your workspace."
+    );
+  });
+
+  it("never labels the rent a contributor paid as sponsored", () => {
+    const text = describeCashOutFeePayer(CONTRIBUTOR_WALLET_PAYER, created("contributor_wallet"));
+    expect(text).toBe(
+      "The network fee and the one-time rent for your Circle USDC token account were paid by your connected wallet."
+    );
+    expect(text).not.toMatch(/sponsor|workspace/i);
+  });
+});
+
+describe("describeUnwrapPaymentBeforeSigning", () => {
+  it("states exactly who pays the fee and, if the account is created, its rent, before the wallet signs", () => {
+    expect(describeUnwrapPaymentBeforeSigning(SPONSORED, {
+      createsDestinationAccount: false, destinationAccountRentPayer: null
+    })).toBe("Your workspace sponsors the network fee.");
+    expect(describeUnwrapPaymentBeforeSigning(SPONSORED, {
+      createsDestinationAccount: true, destinationAccountRentPayer: "workspace_gas_tank"
+    })).toBe(
+      "Your workspace sponsors the network fee and the one-time rent for your Circle USDC token account (about 0.002 SOL)."
+    );
+    expect(describeUnwrapPaymentBeforeSigning(CONTRIBUTOR_WALLET_PAYER, {
+      createsDestinationAccount: false, destinationAccountRentPayer: null
+    })).toBe("Your connected wallet pays the network fee.");
+    expect(describeUnwrapPaymentBeforeSigning(CONTRIBUTOR_WALLET_PAYER, {
+      createsDestinationAccount: true, destinationAccountRentPayer: "contributor_wallet"
+    })).toBe(
+      "Your connected wallet pays the network fee and the one-time rent for your Circle USDC token account (about 0.002 SOL)."
+    );
+  });
+
+  it("never says the workspace sponsors something the contributor's wallet pays", () => {
+    const own = describeUnwrapPaymentBeforeSigning(CONTRIBUTOR_WALLET_PAYER, {
+      createsDestinationAccount: true, destinationAccountRentPayer: "contributor_wallet"
+    });
+    expect(own).not.toMatch(/sponsor|workspace/i);
+  });
+});
+
+describe("planUnwrapAccountFunding", () => {
+  const OWNER = "contributor-wallet";
+
+  it("has the Gas Tank, which also pays the fee, fund a missing account in a sponsored cash-out", () => {
+    expect(planUnwrapAccountFunding({ payer: SPONSORED, ownerAddress: OWNER, destinationExists: false })).toEqual({
+      createDestinationAccount: true,
+      funderAddress: "gas-tank",
+      rentPayer: "workspace_gas_tank"
+    });
+  });
+
+  it("has the contributor's own wallet, which also pays the fee, fund it after the contributor chose that", () => {
+    expect(planUnwrapAccountFunding({
+      payer: CONTRIBUTOR_WALLET_PAYER, ownerAddress: OWNER, destinationExists: false
+    })).toEqual({
+      createDestinationAccount: true,
+      funderAddress: OWNER,
+      rentPayer: "contributor_wallet"
+    });
+  });
+
+  it.each([SPONSORED, CONTRIBUTOR_WALLET_PAYER])(
+    "creates nothing and charges nobody rent when the account already exists (%j)",
+    (payer) => {
+      const plan = planUnwrapAccountFunding({ payer, ownerAddress: OWNER, destinationExists: true });
+      expect(plan.createDestinationAccount).toBe(false);
+      expect(plan.rentPayer).toBeNull();
+    }
+  );
+
+  it("never splits the cost: whoever funds the account is the payer of the whole transaction", () => {
+    for (const payer of [SPONSORED, CONTRIBUTOR_WALLET_PAYER]) {
+      const plan = planUnwrapAccountFunding({ payer, ownerAddress: OWNER, destinationExists: false });
+      expect(plan.funderAddress).toBe(payer.kind === "workspace_gas_tank" ? payer.feePayerAddress : OWNER);
+      expect(plan.rentPayer).toBe(payer.kind);
+    }
+  });
+});
+
+describe("ownWalletCanAffordAccountCreation", () => {
+  const RENT = 2_039_280n;
+
+  it("needs the account's rent plus the network fee", () => {
+    expect(ownWalletCanAffordAccountCreation({
+      walletLamports: RENT + OWN_WALLET_UNWRAP_FEE_BUFFER_LAMPORTS, accountRentLamports: RENT
+    })).toBe(true);
+    expect(ownWalletCanAffordAccountCreation({
+      walletLamports: RENT + OWN_WALLET_UNWRAP_FEE_BUFFER_LAMPORTS - 1n, accountRentLamports: RENT
+    })).toBe(false);
+  });
+
+  it("refuses a wallet that holds the fee but not the rent", () => {
+    expect(ownWalletCanAffordAccountCreation({ walletLamports: 100_000n, accountRentLamports: RENT })).toBe(false);
+    expect(ownWalletCanAffordAccountCreation({ walletLamports: 0n, accountRentLamports: RENT })).toBe(false);
   });
 });
