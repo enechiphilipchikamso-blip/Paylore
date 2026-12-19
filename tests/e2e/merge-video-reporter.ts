@@ -62,7 +62,10 @@ export default class MergeVideoReporter implements Reporter {
 
     const videoPaths = [...this.videosByTestId.values()];
     if (videoPaths.length === 0) {
-      throw new Error("Playwright finished without producing any test videos.");
+      console.warn(
+        "Skipping combined Playwright video because no test videos were saved."
+      );
+      return;
     }
 
     await mkdir(this.outputDir, { recursive: true });
