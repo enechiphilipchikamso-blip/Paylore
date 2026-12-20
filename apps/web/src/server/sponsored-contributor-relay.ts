@@ -791,7 +791,12 @@ export async function handleContributorRelayPost(
     if (error instanceof GasTankSponsorshipPolicyError) {
       const status = error.code.includes("owner_signature") ? 403
         : error.code.includes("encoding_invalid") ? 400 : 409;
-      console.error(JSON.stringify({ event: "sponsored_contributor_relay_policy_rejected", family, code: error.code }));
+      console.error(JSON.stringify({
+        event: "sponsored_contributor_relay_policy_rejected",
+        family,
+        code: error.code,
+        ...(error.detail ? { detail: error.detail } : {})
+      }));
       // Policy codes are non-sensitive identifiers; returning them lets the caller see
       // the actual reason instead of a generic failure.
       return NextResponse.json({ error: error.code }, { status });

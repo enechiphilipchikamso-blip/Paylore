@@ -76,6 +76,7 @@ import {
 } from "@solana/kit";
 import type { findAuthenticatedWallet } from "./authenticated-wallet";
 import { SOLANA_WALLET_CHAIN, browserSolanaRpcUrl } from "./solana-network";
+import { unwrapPlanFailure } from "./transaction-plan-outcome";
 
 type Wallet = Awaited<ReturnType<typeof findAuthenticatedWallet>>;
 const FINALITY_TIMEOUT_MS = 120_000;
@@ -280,7 +281,13 @@ async function executePlan(
       return { signature: transactionSignature };
     }
   });
-  await executor(transactionPlan);
+  try {
+    await executor(transactionPlan);
+  } catch (error) {
+    // The executor wraps whatever a step threw in a generic "failed to execute the
+    // plan" error. Callers (and the contributor) need the step's own error.
+    throw unwrapPlanFailure(error);
+  }
   // Everything is final before the operation is reported as done.
   await Promise.all(signatures.map((encoded) => waitForFinality(rpc, signature(encoded))));
   return signatures;

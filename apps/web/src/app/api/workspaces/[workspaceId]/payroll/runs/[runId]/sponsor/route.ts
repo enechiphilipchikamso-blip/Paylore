@@ -684,7 +684,11 @@ export async function POST(request: Request, { params }: RouteContext) {
       );
     }
     if (error instanceof GasTankSponsorshipPolicyError) {
-      console.error(JSON.stringify({ event: "gas_tank_sponsorship_policy_rejected", code: error.code }));
+      console.error(JSON.stringify({
+        event: "gas_tank_sponsorship_policy_rejected",
+        code: error.code,
+        ...(error.detail ? { detail: error.detail } : {})
+      }));
       const status = error.code === "gas_tank_insufficient_balance" ? 409
         : error.code === "sponsored_simulation_failed" || error.code === "sponsored_simulation_unavailable" ? 503
         : 409;

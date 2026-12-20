@@ -31,10 +31,34 @@ export type SponsoredClaimIntent = {
 };
 
 export class GasTankSponsorshipPolicyError extends Error {
-  constructor(readonly code: string) {
+  /**
+   * `detail` is for the server log only: a short, secret-free account of what the
+   * network said, so an operator can tell why a code was raised. It is never
+   * returned to a browser; the response carries `code` alone.
+   */
+  constructor(readonly code: string, readonly detail?: string) {
     super(code);
     this.name = "GasTankSponsorshipPolicyError";
   }
+}
+
+/** The part of a failed simulation an operator needs: the error, and the program log's last lines. */
+function describeFailedSimulation(simulation: { err: unknown; logs?: unknown }): string {
+  let error: string;
+  try {
+    error = JSON.stringify(simulation.err, (_key, value: unknown) =>
+      typeof value === "bigint" ? value.toString() : value
+    ) ?? String(simulation.err);
+  } catch {
+    error = "unserializable error";
+  }
+  const logs = Array.isArray(simulation.logs)
+    ? simulation.logs
+        .filter((line): line is string => typeof line === "string")
+        .slice(-6)
+        .map((line) => line.slice(0, 160))
+    : [];
+  return `err=${error.slice(0, 200)}${logs.length > 0 ? ` logs=${logs.join(" | ")}` : ""}`;
 }
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
@@ -291,9 +315,9 @@ export function assertSimulationSucceeded(value: unknown): void {
   if (!result || typeof result !== "object" || !("err" in result)) {
     throw new GasTankSponsorshipPolicyError("sponsored_simulation_unavailable");
   }
-  const simulation = result as { err: unknown; unitsConsumed?: unknown };
+  const simulation = result as { err: unknown; logs?: unknown; unitsConsumed?: unknown };
   if (simulation.err !== null) {
-    throw new GasTankSponsorshipPolicyError("sponsored_simulation_failed");
+    throw new GasTankSponsorshipPolicyError("sponsored_simulation_failed", describeFailedSimulation(simulation));
   }
   if (
     typeof simulation.unitsConsumed === "number" &&

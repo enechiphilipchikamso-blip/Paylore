@@ -1,3 +1,4 @@
+import { createTransactionPlanExecutor, singleTransactionPlan } from "@solana/kit";
 import { describe, expect, it } from "vitest";
 import { describeClientError } from "./client-error-message";
 
@@ -44,5 +45,23 @@ describe("client error messages", () => {
     const error = new Error("Internal error", { cause: new Error("RPC request timed out") });
     expect(describeClientError(error, "Payroll claim", "Try again."))
       .toBe("Payroll claim failed: RPC request timed out");
+  });
+
+  it("reports the failed step instead of the plan executor's generic wrapper", async () => {
+    // In a production bundle kit's wrapper reads only "Solana error #7618003".
+    const stepError = new Error("The wallet changed the sponsored transaction after authorization.");
+    const executor = createTransactionPlanExecutor({
+      executeTransactionMessage: async () => { throw stepError; }
+    });
+    const wrapper = await executor(singleTransactionPlan({} as never)).catch((error: unknown) => error);
+    Object.defineProperty(wrapper, "message", {
+      value: "Solana error #7618003; Decode this error by running `npx @solana/errors decode -- 7618003`"
+    });
+
+    const text = describeClientError(wrapper, "Confidential account setup", "Try again.");
+    expect(text).toBe(
+      "Confidential account setup failed: The wallet changed the sponsored transaction after authorization."
+    );
+    expect(text).not.toContain("7618003");
   });
 });

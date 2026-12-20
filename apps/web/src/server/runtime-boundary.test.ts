@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -112,6 +113,28 @@ const isNextOrReact = (specifier: string) =>
 const hasServerOnlyMarker = (file: string) =>
   /(?:^|\n)\s*import\s*["']server-only["']/.test(stripComments(readFileSync(file, "utf8")));
 
+/** The names of the packages under `packages/`, which only the workspace can resolve. */
+const workspacePackages = new Set(
+  readdirSync(join(repoRoot, "packages"))
+    .map((directory) => join(repoRoot, "packages", directory, "package.json"))
+    .filter((manifest) => existsSync(manifest))
+    .map((manifest) => (JSON.parse(readFileSync(manifest, "utf8")) as { name: string }).name)
+);
+
+function nearestTsconfigDirectory(file: string): string {
+  for (let directory = dirname(file); ; directory = dirname(directory)) {
+    if (existsSync(join(directory, "tsconfig.json"))) return directory;
+    if (directory === dirname(directory)) throw new Error(`No tsconfig.json above ${display(file)}`);
+  }
+}
+
+/** `compilerOptions.paths` of the tsconfig esbuild applies to `file` (comments are allowed in tsconfig). */
+function nearestTsconfigPaths(file: string): Record<string, string[]> {
+  const { config, error } = ts.readConfigFile(join(nearestTsconfigDirectory(file), "tsconfig.json"), ts.sys.readFile);
+  if (error) throw new Error(ts.flattenDiagnosticMessageText(error.messageText, "\n"));
+  return (config as { compilerOptions?: { paths?: Record<string, string[]> } }).compilerOptions?.paths ?? {};
+}
+
 const netlifyFunctions = listFiles(netlifyRoot, (path) => /\.mts$/.test(path)).sort();
 const clientModules = listFiles(sourceRoot, (path) => /\.(ts|tsx)$/.test(path) && !/\.test\./.test(path))
   .filter((path) => /^\s*["']use client["']/.test(stripComments(readFileSync(path, "utf8"))))
@@ -147,6 +170,44 @@ describe("standalone Netlify functions", () => {
     ]));
     // The traversal is real: it follows more than the function's own imports.
     expect(reach.files.size).toBeGreaterThan(8);
+  });
+
+  /**
+   * Netlify bundles a function with esbuild, which inlines relative imports but leaves a bare
+   * package name for Node to load from `node_modules` at run time. A workspace package is not
+   * installed there (and its entry is TypeScript source), so a function that reached one by name
+   * died at start-up with ERR_MODULE_NOT_FOUND for "@paylore/database". esbuild inlines a bare
+   * name only when the nearest tsconfig of the importing file maps it to source, which is also
+   * what `next build` and the type checker read.
+   */
+  it.each(netlifyFunctions.map((file) => [display(file), file] as const))(
+    "%s reaches every workspace package through a tsconfig path to its source",
+    (_name, file) => {
+      const reach = reachFrom(file);
+      const unmapped: string[] = [];
+      for (const reached of reach.files) {
+        if (!/\.(m?ts|tsx)$/.test(reached)) continue;
+        for (const specifier of runtimeSpecifiers(readFileSync(reached, "utf8"))) {
+          if (!workspacePackages.has(specifier)) continue;
+          const target = nearestTsconfigPaths(reached)[specifier]?.[0];
+          if (!target || !existsSync(resolve(nearestTsconfigDirectory(reached), target))) {
+            unmapped.push(`${display(reached)} -> ${specifier}`);
+          }
+        }
+      }
+      expect(unmapped).toEqual([]);
+    }
+  );
+
+  it("find the database package by a path, so the check above is not vacuous", () => {
+    const reachesDatabaseByName = netlifyFunctions.some((file) =>
+      [...reachFrom(file).files].some((reached) =>
+        /\.(m?ts|tsx)$/.test(reached) &&
+        runtimeSpecifiers(readFileSync(reached, "utf8")).includes("@paylore/database")
+      )
+    );
+    expect(workspacePackages.has("@paylore/database")).toBe(true);
+    expect(reachesDatabaseByName).toBe(true);
   });
 });
 

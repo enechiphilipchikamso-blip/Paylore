@@ -1,3 +1,4 @@
+import { createTransactionPlanExecutor, singleTransactionPlan } from "@solana/kit";
 import { describe, expect, it, vi } from "vitest";
 import { CONTRIBUTOR_SPONSORSHIP_UNAVAILABLE_MESSAGE } from "./gas-tank-error-messages";
 import {
@@ -367,6 +368,37 @@ describe("describeSponsoredFlowError", () => {
       "Cash-out failed: Wallet closed"
     );
     expect(describeSponsoredFlowError(undefined, "Cash-out", "fallback")).toBe("Cash-out failed: fallback");
+  });
+});
+
+describe("a relay refusal that passes through a transaction plan executor", () => {
+  /** Kit's executor never rethrows a step's error: it throws a generic wrapper around it. */
+  async function throughExecutor(refusal: SponsoredRelayError) {
+    const executor = createTransactionPlanExecutor({
+      executeTransactionMessage: async () => { throw refusal; }
+    });
+    return executor(singleTransactionPlan({} as never)).catch((error: unknown) => error);
+  }
+
+  it("is still recognised as the neutral sponsorship refusal", async () => {
+    const wrapped = await throughExecutor(
+      new SponsoredRelayError("unavailable", "ignored", "gas_tank_insufficient_balance", 409)
+    );
+    expect(wrapped).not.toBeInstanceOf(SponsoredRelayError);
+    expect(isSponsorshipUnavailable(wrapped)).toBe(true);
+    expect(describeSponsoredFlowError(wrapped, "Confidential account setup", "unknown")).toBe(
+      CONTRIBUTOR_SPONSORSHIP_UNAVAILABLE_MESSAGE
+    );
+  });
+
+  it("is never mistaken for one when the transaction may already be on the network", async () => {
+    const wrapped = await throughExecutor(
+      new SponsoredRelayError("unknown", "The sponsored transaction could not be reconciled.", null, 503)
+    );
+    expect(isSponsorshipUnavailable(wrapped)).toBe(false);
+    expect(describeSponsoredFlowError(wrapped, "Cash-out", "unknown")).toBe(
+      "Cash-out failed: The sponsored transaction could not be reconciled."
+    );
   });
 });
 

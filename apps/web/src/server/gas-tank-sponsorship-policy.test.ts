@@ -312,6 +312,51 @@ describe("Gas Tank sponsorship policy", () => {
       .toThrow("sponsored_compute_limit_exceeded");
     expect(() => assertSimulationSucceeded({ value: { err: null, unitsConsumed: 80_000 } })).not.toThrow();
   });
+
+  describe("what a failed simulation leaves for the operator's log", () => {
+    function failure(value: unknown): GasTankSponsorshipPolicyError {
+      try {
+        assertSimulationSucceeded({ value });
+      } catch (error) {
+        return error as GasTankSponsorshipPolicyError;
+      }
+      throw new Error("the simulation should have been refused");
+    }
+
+    it("keeps the code as the message and adds the network's error and the log's last lines as detail", () => {
+      const error = failure({
+        err: { InstructionError: [3, "Custom"] },
+        logs: [
+          "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+          ...Array.from({ length: 8 }, (_, index) => `Program log: step ${index}`),
+          "Program ZkE1Gama1Proof11111111111111111111111111111 failed: invalid instruction data"
+        ]
+      });
+      expect(error.code).toBe("sponsored_simulation_failed");
+      expect(error.message).toBe("sponsored_simulation_failed");
+      expect(error.detail).toContain('err={"InstructionError":[3,"Custom"]}');
+      expect(error.detail).toContain("failed: invalid instruction data");
+      // Only the last six lines, so the first ones are gone.
+      expect(error.detail).not.toContain("ComputeBudget111");
+      expect(error.detail).not.toContain("step 0");
+      expect(error.detail).toContain("step 7");
+    });
+
+    it("stays small and survives errors that cannot be serialized", () => {
+      const circular: Record<string, unknown> = {};
+      circular.self = circular;
+      expect(failure({ err: circular, logs: null }).detail).toBe("err=unserializable error");
+
+      const long = failure({ err: "x".repeat(5_000), logs: ["y".repeat(5_000), 7, null] }).detail ?? "";
+      expect(long.length).toBeLessThan(500);
+    });
+
+    it("carries no detail for a refusal that is not about the network's answer", () => {
+      expect(() => assertSimulationSucceeded(null)).toThrow(
+        expect.objectContaining({ code: "sponsored_simulation_unavailable", detail: undefined })
+      );
+    });
+  });
 });
 
 

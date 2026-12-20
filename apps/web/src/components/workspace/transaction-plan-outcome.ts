@@ -180,6 +180,47 @@ export function isTrackingFailure(error: unknown): boolean {
   return explainingErrors(error).some((item) => item instanceof TransactionTrackingFailedError);
 }
 
+/** The code `@solana/errors` gives the error a plan executor throws when a step of the plan failed. */
+export const FAILED_TO_EXECUTE_TRANSACTION_PLAN_ERROR_CODE = 7618003;
+
+/** The error of the first failed step of a plan-result tree, in plan order. */
+function firstFailedStepError(node: unknown, level = 0): unknown {
+  const item = asRecord(node);
+  if (!item || level > 8) return undefined;
+  if (item.kind === "single") return item.status === "failed" ? item.error : undefined;
+  if (!Array.isArray(item.plans)) return undefined;
+  for (const child of item.plans) {
+    const found = firstFailedStepError(child, level + 1);
+    if (found !== undefined && found !== null) return found;
+  }
+  return undefined;
+}
+
+/**
+ * Returns the error a failed plan step threw, instead of the executor's generic
+ * wrapper around it. Any other error is returned unchanged.
+ *
+ * A browser flow needs this for two reasons. The wrapper's message is only
+ * "Solana error #7618003" in a production bundle, so a contributor is told
+ * nothing about why the step failed. And a flow that decides what to do next
+ * from the kind of error (a relay refusal, a rejected wallet prompt) never
+ * matches the wrapper, so every failure would fall through as an unknown one.
+ */
+export function unwrapPlanFailure(error: unknown): unknown {
+  let current = error;
+  // A step can itself run a plan, so look through nested wrappers, but only so far.
+  for (let depth = 0; depth < 4; depth += 1) {
+    const record = asRecord(current);
+    const context = asRecord(record?.context);
+    if (!record || context?.__code !== FAILED_TO_EXECUTE_TRANSACTION_PLAN_ERROR_CODE) return current;
+    // The result tree is the supported source; `cause` is deprecated but still set.
+    const inner = firstFailedStepError(context.transactionPlanResult) ?? record.cause;
+    if (inner === undefined || inner === null) return current;
+    current = inner;
+  }
+  return current;
+}
+
 /** The code `@solana/errors` gives a send that the node's preflight simulation rejected. */
 export const PREFLIGHT_FAILURE_ERROR_CODE = -32002;
 

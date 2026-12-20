@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
-import { SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE } from "@solana/kit";
 import {
+  SOLANA_ERROR__INSTRUCTION_PLANS__FAILED_TO_EXECUTE_TRANSACTION_PLAN,
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+  createTransactionPlanExecutor,
+  sequentialTransactionPlan,
+  singleTransactionPlan
+} from "@solana/kit";
+import {
+  FAILED_TO_EXECUTE_TRANSACTION_PLAN_ERROR_CODE,
   PREFLIGHT_FAILURE_ERROR_CODE,
   TRANSIENT_SUBMIT_ATTEMPTS,
   TransactionFinalityFailedError,
@@ -14,7 +21,8 @@ import {
   isTrackingFailure,
   isTransientSubmitError,
   readExecutionOutcome,
-  submitWithTransientRetry
+  submitWithTransientRetry,
+  unwrapPlanFailure
 } from "./transaction-plan-outcome";
 
 /** What `@solana/kit` throws: the step's error is only the `cause` of a wrapper. */
@@ -181,6 +189,107 @@ describe("readExecutionOutcome", () => {
   it("recognises a signature that could not be recorded", () => {
     expect(isTrackingFailure(wrappedPlanFailure(new TransactionTrackingFailedError("sig")))).toBe(true);
     expect(isTrackingFailure(wrappedPlanFailure(new Error("other")))).toBe(false);
+  });
+});
+
+describe("unwrapPlanFailure", () => {
+  /** Runs kit's real executor over a plan whose steps throw, and returns what it throws. */
+  async function failWith(...steps: Array<() => Promise<{ signature: string }>>) {
+    const executor = createTransactionPlanExecutor({
+      executeTransactionMessage: async (_context, message) =>
+        (message as unknown as { run: () => Promise<{ signature: string }> }).run() as never
+    });
+    const plan = sequentialTransactionPlan(
+      steps.map((run) => singleTransactionPlan({ run } as never))
+    );
+    return executor(plan).then(
+      () => { throw new Error("the plan should have failed"); },
+      (error: unknown) => error
+    );
+  }
+
+  it("matches kit's own error code, so a kit upgrade cannot silently break the check", () => {
+    expect(FAILED_TO_EXECUTE_TRANSACTION_PLAN_ERROR_CODE).toBe(
+      SOLANA_ERROR__INSTRUCTION_PLANS__FAILED_TO_EXECUTE_TRANSACTION_PLAN
+    );
+  });
+
+  it("returns the very error the failed step threw from kit's real executor", async () => {
+    class RelayRefusal extends Error {}
+    const refusal = new RelayRefusal("The sponsored transaction was refused.");
+    const thrown = await failWith(async () => { throw refusal; });
+
+    // What a contributor saw: the executor's wrapper, which says nothing about the step.
+    expect((thrown as { context?: { __code?: number } }).context?.__code).toBe(
+      FAILED_TO_EXECUTE_TRANSACTION_PLAN_ERROR_CODE
+    );
+    expect(thrown).not.toBeInstanceOf(RelayRefusal);
+
+    const unwrapped = unwrapPlanFailure(thrown);
+    expect(unwrapped).toBe(refusal);
+    expect(unwrapped).toBeInstanceOf(RelayRefusal);
+  });
+
+  it("reports the first step that failed, not a later one that never ran", async () => {
+    const first = new Error("first step failed");
+    const second = vi.fn(async () => ({ signature: "never" }));
+    const thrown = await failWith(async () => { throw first; }, second);
+    expect(second).not.toHaveBeenCalled();
+    expect(unwrapPlanFailure(thrown)).toBe(first);
+  });
+
+  it("reads the failed step from the result tree even when `cause` is gone", () => {
+    const step = new Error("step failed");
+    const wrapper = Object.assign(new Error("Solana error #7618003"), {
+      context: {
+        __code: FAILED_TO_EXECUTE_TRANSACTION_PLAN_ERROR_CODE,
+        transactionPlanResult: {
+          kind: "sequential",
+          plans: [
+            { kind: "single", status: "successful" },
+            { kind: "parallel", plans: [{ kind: "single", status: "failed", error: step }] }
+          ]
+        }
+      }
+    });
+    expect(unwrapPlanFailure(wrapper)).toBe(step);
+  });
+
+  it("falls back to `cause`, which kit still sets, when there is no result tree", () => {
+    const step = new Error("step failed");
+    const wrapper = Object.assign(new Error("Solana error #7618003", { cause: step }), {
+      context: { __code: FAILED_TO_EXECUTE_TRANSACTION_PLAN_ERROR_CODE }
+    });
+    expect(unwrapPlanFailure(wrapper)).toBe(step);
+  });
+
+  it("looks through a wrapper that a step itself threw, but not forever", () => {
+    const root = new Error("root");
+    const wrap = (inner: unknown) => Object.assign(new Error("wrapper", { cause: inner }), {
+      context: { __code: FAILED_TO_EXECUTE_TRANSACTION_PLAN_ERROR_CODE }
+    });
+    expect(unwrapPlanFailure(wrap(wrap(root)))).toBe(root);
+
+    const cyclic = wrap(undefined) as Error & { cause?: unknown };
+    cyclic.cause = cyclic;
+    expect(() => unwrapPlanFailure(cyclic)).not.toThrow();
+  });
+
+  it("keeps the wrapper when it explains nothing, such as a plan that was aborted without a reason", () => {
+    const wrapper = Object.assign(new Error("Solana error #7618003"), {
+      context: { __code: FAILED_TO_EXECUTE_TRANSACTION_PLAN_ERROR_CODE }
+    });
+    expect(unwrapPlanFailure(wrapper)).toBe(wrapper);
+  });
+
+  it.each([
+    ["an ordinary error", new Error("boom")],
+    ["another Solana error", Object.assign(new Error("x"), { context: { __code: PREFLIGHT_FAILURE_ERROR_CODE } })],
+    ["a string", "boom"],
+    ["undefined", undefined],
+    ["null", null]
+  ])("returns %s unchanged", (_name, value) => {
+    expect(unwrapPlanFailure(value)).toBe(value);
   });
 });
 

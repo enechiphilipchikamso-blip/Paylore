@@ -20,7 +20,8 @@
       }
     ],
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@paylore/database": ["../../packages/database/src/index.ts"]
     }
   },
   "include": [

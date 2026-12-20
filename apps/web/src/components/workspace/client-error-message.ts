@@ -1,3 +1,5 @@
+import { unwrapPlanFailure } from "./transaction-plan-outcome";
+
 /**
  * Text that wallets and RPC providers return when they have nothing useful to
  * say (JSON-RPC -32603 is literally "Internal error"). Paylore never writes
@@ -16,10 +18,13 @@ function messageOf(value: unknown): string {
 }
 
 export function describeClientError(
-  error: unknown,
+  thrown: unknown,
   operation: string,
   fallback: string
 ): string {
+  // A plan executor's generic wrapper reads "Solana error #7618003" in a production
+  // bundle; the step's own error is the one that says what went wrong.
+  const error = unwrapPlanFailure(thrown);
   const reason = messageOf(error);
   const cause = error instanceof Error ? messageOf(error.cause) : "";
   const detail = GENERIC_PROVIDER_TEXT.test(reason) && cause && !GENERIC_PROVIDER_TEXT.test(cause)

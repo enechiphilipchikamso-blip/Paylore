@@ -20,6 +20,7 @@ import {
   isNeutralSponsorshipCode
 } from "./gas-tank-error-messages";
 import { describeClientError } from "./client-error-message";
+import { unwrapPlanFailure } from "./transaction-plan-outcome";
 
 export type SponsoredRelayFailure =
   | "unavailable"
@@ -276,10 +277,12 @@ export function newSponsoredOperationKey(random: Pick<Crypto, "getRandomValues">
  * workspace administration information.
  */
 export function describeSponsoredFlowError(
-  error: unknown,
+  thrown: unknown,
   operation: string,
   fallback: string
 ): string {
+  // A plan executor hands back its own wrapper, which is never a SponsoredRelayError.
+  const error = unwrapPlanFailure(thrown);
   if (error instanceof SponsoredRelayError && error.kind === "unavailable") {
     return CONTRIBUTOR_SPONSORSHIP_UNAVAILABLE_MESSAGE;
   }
@@ -287,6 +290,7 @@ export function describeSponsoredFlowError(
 }
 
 /** True when the server refused before signing or sending anything for lack of sponsorship. */
-export function isSponsorshipUnavailable(error: unknown): boolean {
+export function isSponsorshipUnavailable(thrown: unknown): boolean {
+  const error = unwrapPlanFailure(thrown);
   return error instanceof SponsoredRelayError && error.kind === "unavailable";
 }
