@@ -77,6 +77,7 @@ import {
 import type { findAuthenticatedWallet } from "./authenticated-wallet";
 import { SOLANA_WALLET_CHAIN, browserSolanaRpcUrl } from "./solana-network";
 import { unwrapPlanFailure } from "./transaction-plan-outcome";
+import { assertWalletKeptSponsoredMessage } from "./sponsored-wallet-signature";
 
 type Wallet = Awaited<ReturnType<typeof findAuthenticatedWallet>>;
 const FINALITY_TIMEOUT_MS = 120_000;
@@ -211,8 +212,22 @@ async function executePlan(
             data: SETUP_AUTHORIZATION_MEMO
           }, message)
         : message;
+      // The planner stamps every step with a blockhash before the first one runs, so
+      // later steps reached the wallet with an aged one, and a just-confirmed
+      // blockhash can be unknown to the wallet's own RPC node. Solflare then reports
+      // a devnet transaction as "for mainnet" or replaces the blockhash itself. Each
+      // step therefore gets a finalized blockhash, known to every node, right before
+      // the wallet sees it.
+      const latest = await rpc.getLatestBlockhash({ commitment: "finalized" }).send();
+      const currentMessage = setTransactionMessageLifetimeUsingBlockhash(
+        {
+          blockhash: blockhash(latest.value.blockhash),
+          lastValidBlockHeight: BigInt(latest.value.lastValidBlockHeight)
+        },
+        authorizedMessage
+      );
       const partiallySigned =
-        await partiallySignTransactionMessageWithSigners(authorizedMessage);
+        await partiallySignTransactionMessageWithSigners(currentMessage);
       const encoded = getBase64EncodedWireTransaction(partiallySigned);
       const transaction = Uint8Array.from(atob(encoded), (character) =>
         character.charCodeAt(0)
@@ -237,14 +252,11 @@ async function executePlan(
         });
         const originalDecoded = getTransactionDecoder().decode(transaction);
         const signedDecoded = getTransactionDecoder().decode(signed.signedTransaction);
-        if (!sameBytes(
+        // Only a refreshed blockhash is accepted; any other change throws here.
+        assertWalletKeptSponsoredMessage(
           Uint8Array.from(originalDecoded.messageBytes),
           Uint8Array.from(signedDecoded.messageBytes)
-        )) {
-          throw new Error(
-            "The wallet changed the sponsored transaction after authorization. No transaction was submitted."
-          );
-        }
+        );
         if (!signedDecoded.signatures[owner] ||
             signedDecoded.signatures[owner]!.every((byte) => byte === 0)) {
           throw new Error(

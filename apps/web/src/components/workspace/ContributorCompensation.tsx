@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { findAuthenticatedWallet } from "./authenticated-wallet";
+import { LocalDateTime } from "./LocalDateTime";
 import { ensureClaimAndCashOutAccount } from "./claim-and-cash-out-setup";
 import { describeContributorClaimPending, getClaimAndCashOutOutcome } from "./claim-and-cash-out-outcome";
 import { ClaimAndCashOutStatus } from "./claim-and-cash-out-status";
@@ -958,7 +959,7 @@ export function ContributorCompensation({
                     return (
                       <tr key={allocation.id} data-testid={`payroll-allocation-${allocation.id}`}>
                         <td>
-                          {new Date(allocation.runCreatedAt).toLocaleDateString()}
+                          <LocalDateTime value={allocation.runCreatedAt} dateOnly />
                           <br />
                           <code title={allocation.runId}>{shortReference(allocation.runId)}</code>
                         </td>
@@ -968,7 +969,7 @@ export function ContributorCompensation({
                           <br />
                           <span className="contributor-compensation__detail">
                             {state.detail}
-                            {settledAt ? ` on ${new Date(settledAt).toLocaleString()}` : ""}
+                            {settledAt ? <>{" on "}<LocalDateTime value={settledAt} /></> : null}
                           </span>
                           {allocation.settlementSignature && (allocation.status === "claimed" || allocation.status === "settlement_pending") ? (
                             <>
