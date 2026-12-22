@@ -14,6 +14,7 @@ import {
   generateKeyPairSigner,
   getBase64EncodedWireTransaction,
   getCompiledTransactionMessageDecoder,
+  getCompiledTransactionMessageEncoder,
   getTransactionDecoder,
   partiallySignTransactionMessageWithSigners,
   setTransactionMessageLifetimeUsingBlockhash,
@@ -48,6 +49,8 @@ import { SPL_MEMO_PROGRAM_ADDRESS } from "../sponsored-authorization-memos";
 export type FixtureTransaction = {
   /** Wire size of the transaction as the browser would hand it to the relay. */
   wireBytes: number;
+  /** The compiled message bytes the wallet is asked to sign and the owner's signature covers. */
+  messageBytes: Uint8Array;
   message: DecodedSetupMessage;
 };
 
@@ -133,24 +136,96 @@ export async function compileSponsoredPlan(input: {
     const partiallySigned = await partiallySignTransactionMessageWithSigners(message);
     const wire = Buffer.from(getBase64EncodedWireTransaction(partiallySigned), "base64");
     const decoded = getTransactionDecoder().decode(wire);
-    const body = getCompiledTransactionMessageDecoder().decode(decoded.messageBytes);
-    if (body.version !== 0) throw new Error("sponsored fixtures compile version 0 messages only");
     compiled.push({
       wireBytes: wire.length,
-      message: {
-        version: body.version,
-        staticAccounts: body.staticAccounts,
-        header: body.header,
-        instructions: body.instructions.map((instruction) => ({
-          programAddressIndex: instruction.programAddressIndex,
-          accountIndices: instruction.accountIndices,
-          data: instruction.data
-        })),
-        addressTableLookups: []
-      }
+      messageBytes: Uint8Array.from(decoded.messageBytes),
+      message: decodeSponsoredMessage(Uint8Array.from(decoded.messageBytes))
     });
   }
   return compiled;
+}
+
+/** A compiled message exactly as the relay hands it to the allowlists. */
+export function decodeSponsoredMessage(messageBytes: Uint8Array): DecodedSetupMessage {
+  const body = getCompiledTransactionMessageDecoder().decode(messageBytes);
+  if (body.version !== 0) throw new Error("sponsored fixtures compile version 0 messages only");
+  return {
+    version: body.version,
+    staticAccounts: body.staticAccounts,
+    header: body.header,
+    instructions: body.instructions.map((instruction) => ({
+      programAddressIndex: instruction.programAddressIndex,
+      accountIndices: instruction.accountIndices,
+      data: instruction.data
+    })),
+    addressTableLookups: []
+  };
+}
+
+export type WalletInstruction = {
+  program: string;
+  /**
+   * Account addresses, in order. One the message lacks is added as a read-only non-signer, which
+   * is how Lighthouse's checks and the Compute Budget program reach a transaction.
+   */
+  accounts?: readonly string[];
+  data: ArrayLike<number>;
+};
+
+export type WalletEdit = {
+  /** Instructions a wallet puts ahead of the plan, as Phantom does with a priority fee. */
+  before?: readonly WalletInstruction[];
+  /** Instructions a wallet puts after the plan, as Phantom and Solflare do with guard assertions. */
+  after?: readonly WalletInstruction[];
+  /** Instructions put inside the plan, ahead of the plan's own instruction at `position`. No wallet does this. */
+  between?: { position: number; instructions: readonly WalletInstruction[] };
+  /** A different recent blockhash, as a wallet that does not know the original one writes. */
+  lifetimeToken?: string;
+};
+
+/**
+ * The message bytes a wallet hands back after it edits an unsigned transaction. The plan's own
+ * instructions and accounts are untouched, so the same bytes can be put to the browser's check
+ * and to the relay's allowlist.
+ */
+export function walletEditedMessage(messageBytes: Uint8Array, edit: WalletEdit): Uint8Array {
+  const original = getCompiledTransactionMessageDecoder().decode(messageBytes);
+  if (original.version !== 0) throw new Error("sponsored fixtures compile version 0 messages only");
+  const staticAccounts: Address[] = [...original.staticAccounts];
+  const header = { ...original.header };
+  const indexOf = (account: string): number => {
+    let index = staticAccounts.indexOf(account as Address);
+    if (index === -1) {
+      staticAccounts.push(account as Address);
+      header.numReadonlyNonSignerAccounts += 1;
+      index = staticAccounts.length - 1;
+    }
+    return index;
+  };
+  const compile = (instruction: WalletInstruction) => ({
+    programAddressIndex: indexOf(instruction.program),
+    accountIndices: (instruction.accounts ?? []).map(indexOf),
+    data: Uint8Array.from(instruction.data)
+  });
+  const before = (edit.before ?? []).map(compile);
+  const after = (edit.after ?? []).map(compile);
+  const inside = (edit.between?.instructions ?? []).map(compile);
+  const position = edit.between?.position ?? 0;
+  return Uint8Array.from(
+    getCompiledTransactionMessageEncoder().encode({
+      ...original,
+      header,
+      staticAccounts,
+      lifetimeToken: (edit.lifetimeToken ?? original.lifetimeToken) as typeof original.lifetimeToken,
+      instructions: [
+        ...before,
+        ...original.instructions.slice(0, position),
+        ...inside,
+        ...original.instructions.slice(position),
+        ...after
+      ]
+    })
+  );
 }
 
 function confidentialTokenAccountData(input: {

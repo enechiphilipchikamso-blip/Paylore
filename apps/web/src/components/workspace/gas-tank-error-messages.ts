@@ -150,6 +150,10 @@ const GAS_TANK_ERROR_MESSAGES: Record<string, string> = {
     "The sponsored transaction could not be completed or confirmed. If it was sent, Paylore reconciles it on its own; refresh before trying again.",
   invalid_sponsorship_request:
     "The sponsored request was not in the expected format, so nothing was signed. Reload the page and retry.",
+  sponsored_wallet_instruction_denied:
+    "Your wallet added an instruction to this sponsored transaction that Paylore does not allow, so it was not signed or submitted. Nothing moved. Try again; if it repeats, contact support.",
+  sponsored_wallet_priority_fee_denied:
+    "Your wallet set a network priority fee above what Paylore allows on a sponsored transaction, so it was not signed or submitted. Nothing moved. Try again; if it repeats, contact support.",
   confidential_account_close_not_eligible:
     "This account cannot be closed while qualifying compensation obligations remain.",
   workspace_busy:

@@ -1,7 +1,14 @@
 import { getAddressDecoder } from "@solana/kit";
 import {
+  MAX_WALLET_ADDED_INSTRUCTIONS,
+  isWalletAdditionProgram,
+  type WalletAddedInstruction
+} from "../components/workspace/sponsored-wallet-additions";
+import {
   GasTankSponsorshipPolicyError,
+  assertAllowedWalletAdditions,
   compiledAccountRole,
+  countOwnInstructions,
   type DecodedSetupMessage
 } from "./gas-tank-sponsorship-policy";
 import {
@@ -24,7 +31,10 @@ import {
  *  - the contributor's own signature is present, carried by exactly one memo;
  *  - every signer is the Gas Tank, the contributor, or an account that this same
  *    transaction creates;
- *  - no address-table lookups and no program outside the lists below.
+ *  - no address-table lookups and no program outside the lists below, except that a
+ *    wallet may add priority-fee and Lighthouse guard instructions around the plan:
+ *    `reviewWalletAdditions` (components/workspace/sponsored-wallet-additions.ts) defines
+ *    what is accepted, and the browser applies the same review after the wallet signs.
  */
 
 export type ContributorSponsoredFamily = "confidential_account_close" | "contributor_cash_out";
@@ -113,8 +123,8 @@ function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
-function reject(code: string): never {
-  throw new GasTankSponsorshipPolicyError(code);
+function reject(code: string, detail?: string): never {
+  throw new GasTankSponsorshipPolicyError(code, detail);
 }
 
 export function assertAllowedContributorSponsoredMessage(input: {
@@ -138,7 +148,8 @@ export function assertAllowedContributorSponsoredMessage(input: {
     message.version !== 0 ||
     message.addressTableLookups?.length ||
     message.instructions.length < 2 ||
-    message.instructions.length > MAX_INSTRUCTIONS_PER_TRANSACTION ||
+    message.instructions.length > MAX_INSTRUCTIONS_PER_TRANSACTION + MAX_WALLET_ADDED_INSTRUCTIONS ||
+    countOwnInstructions(message) > MAX_INSTRUCTIONS_PER_TRANSACTION ||
     message.staticAccounts[0] !== feePayerAddress ||
     ownerAddress === feePayerAddress
   ) {
@@ -155,6 +166,7 @@ export function assertAllowedContributorSponsoredMessage(input: {
   const reserved = new Set([ownerAddress, feePayerAddress, tokenAccountAddress, mintAddress]);
   const created = new Set<string>();
   const actions = new Set<ContributorSponsoredAction>();
+  const walletAdded: WalletAddedInstruction[] = [];
   const addressDecoder = getAddressDecoder();
   let memoCount = 0;
   let rentLamports = 0n;
@@ -186,6 +198,20 @@ export function assertAllowedContributorSponsoredMessage(input: {
     }
     const program = addressAt(instruction.programAddressIndex);
     const bytes = data as Uint8Array;
+
+    // Priority-fee and guard instructions a wallet adds around the plan. They are judged together
+    // once the plan's own instructions have been checked, and never count as the plan's action.
+    if (program !== undefined && isWalletAdditionProgram(program)) {
+      walletAdded.push({
+        programAddress: program,
+        accounts: accounts.map((index) => ({
+          address: addressAt(index) as string,
+          signer: roleAt(index).signer
+        })),
+        data: bytes
+      });
+      continue;
+    }
 
     if (program === SPL_MEMO_PROGRAM_ADDRESS) {
       if (accounts.length !== 1 || !requireSigner(accounts[0], ownerAddress) || !equalBytes(bytes, memo)) {
@@ -401,9 +427,12 @@ export function assertAllowedContributorSponsoredMessage(input: {
       continue;
     }
 
-    reject("sponsored_program_denied");
+    reject("sponsored_program_denied", `program ${program}`);
   }
 
+  // The plan's own temporary accounts sign for themselves, so a check that lists one of them
+  // as a signer is not asking for a signature the request does not already need.
+  assertAllowedWalletAdditions(walletAdded, new Set([feePayerAddress, ownerAddress, ...created]));
   if (memoCount !== 1) reject("sponsored_memo_instruction_denied");
   if (actions.size === 0) reject("sponsored_instruction_missing");
   // The Gas Tank pays for the Circle-USDC account only as part of an actual unwrap into it, never

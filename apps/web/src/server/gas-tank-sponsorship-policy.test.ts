@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { AccountRole, address, getAddressEncoder } from "@solana/kit";
+import { COMPUTE_BUDGET_PROGRAM_ID, LIGHTHOUSE_PROGRAM_ID } from "../components/workspace/gas-tank-funding-programs";
 import {
   assertAllowedPayrollInstructionSet,
   classifyPreparedSponsorshipState,
@@ -373,8 +374,11 @@ describe("company-sponsored confidential-account setup instruction policy", () =
   const memo = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
   const message = (instructions: Array<{programAddressIndex:number;accountIndices:number[];data:Uint8Array}>) => ({
     version: 0,
-    staticAccounts: [gasTank, owner, token, mint, system, token2022, associated, instructionsSysvar, proof, memo],
-    header: { numSignerAccounts: 2, numReadonlySignerAccounts: 1, numReadonlyNonSignerAccounts: 7 },
+    staticAccounts: [
+      gasTank, owner, token, mint, system, token2022, associated, instructionsSysvar, proof, memo,
+      COMPUTE_BUDGET_PROGRAM_ID, LIGHTHOUSE_PROGRAM_ID
+    ],
+    header: { numSignerAccounts: 2, numReadonlySignerAccounts: 1, numReadonlyNonSignerAccounts: 9 },
     instructions,
     addressTableLookups: []
   });
@@ -454,5 +458,132 @@ describe("company-sponsored confidential-account setup instruction policy", () =
     withLookup.message.addressTableLookups = [{}] as never;
     expect(() => assertAllowedConfidentialAccountSetupMessage(withLookup))
       .toThrow("confidential_setup_transaction_invalid");
+  });
+
+  describe("priority-fee and guard instructions a wallet adds to the unsigned transaction", () => {
+    const COMPUTE_BUDGET = 10;
+    const LIGHTHOUSE = 11;
+    type Instruction = { programAddressIndex: number; accountIndices: number[]; data: Uint8Array };
+
+    const plan = (): Instruction[] => [
+      { programAddressIndex: 6, accountIndices: [0, 2, 1, 3, 4, 5], data: Uint8Array.of(1) },
+      { programAddressIndex: 5, accountIndices: [2, 0, 4, 1], data: Uint8Array.of(29, 5, 0) },
+      { programAddressIndex: 5, accountIndices: [2, 3, 7, 1], data: Uint8Array.of(27, 2, 0, 0) },
+      { programAddressIndex: 8, accountIndices: [], data: Uint8Array.of(4, 1, 2) },
+      { programAddressIndex: 8, accountIndices: [], data: Uint8Array.of(1, 1, 2) }
+    ];
+    const proofOnly = (): Instruction => ({ programAddressIndex: 8, accountIndices: [], data: Uint8Array.of(4, 1, 2) });
+    const limit = (units: number): Instruction => ({
+      programAddressIndex: COMPUTE_BUDGET,
+      accountIndices: [],
+      data: Uint8Array.of(2, units & 0xff, (units >> 8) & 0xff, (units >> 16) & 0xff, (units >>> 24) & 0xff)
+    });
+    const price = (microLamports: bigint): Instruction => {
+      const data = new Uint8Array(9);
+      data[0] = 3;
+      new DataView(data.buffer).setBigUint64(1, microLamports, true);
+      return { programAddressIndex: COMPUTE_BUDGET, accountIndices: [], data };
+    };
+    const guard = (discriminator: number, accountIndices = [1, 2]): Instruction => ({
+      programAddressIndex: LIGHTHOUSE,
+      accountIndices,
+      data: Uint8Array.of(discriminator, 0, 0, 0, 0, 0, 0, 0, 0)
+    });
+    /** The plan's own, harmless instruction, repeated; the policy has no limit on repeats. */
+    const immutableOwner = (): Instruction => ({ programAddressIndex: 5, accountIndices: [2], data: Uint8Array.of(22) });
+    const ownInstructions = (count: number): Instruction[] => [
+      ...Array.from({ length: count - 1 }, immutableOwner),
+      proofOnly()
+    ];
+
+    function failureOf(input: ReturnType<typeof setupInput>): GasTankSponsorshipPolicyError {
+      try {
+        assertAllowedConfidentialAccountSetupMessage(input);
+      } catch (error) {
+        expect(error).toBeInstanceOf(GasTankSponsorshipPolicyError);
+        return error as GasTankSponsorshipPolicyError;
+      }
+      throw new Error("expected the setup message to be refused");
+    }
+
+    it("accepts Phantom's priority fee ahead of the plan and Lighthouse's checks after it", () => {
+      const plain = assertAllowedConfidentialAccountSetupMessage(setupInput(plan()));
+      const withWallet = assertAllowedConfidentialAccountSetupMessage(
+        setupInput([limit(250_000), price(10_000n), ...plan(), guard(5), guard(9)])
+      );
+      expect(withWallet).toEqual(plain);
+    });
+
+    it("counts only the plan's own instructions against its limit of 12", () => {
+      expect(() => assertAllowedConfidentialAccountSetupMessage(setupInput(ownInstructions(12)))).not.toThrow();
+      const tenAdded = [limit(1), price(1n), ...Array.from({ length: 8 }, () => guard(2))];
+      expect(() =>
+        assertAllowedConfidentialAccountSetupMessage(setupInput([...tenAdded, ...ownInstructions(12)]))
+      ).not.toThrow();
+      // A thirteenth instruction of the plan's own is refused as before, whatever else is there.
+      expect(failureOf(setupInput(ownInstructions(13))).code).toBe("confidential_setup_transaction_invalid");
+      expect(failureOf(setupInput([limit(1), ...ownInstructions(13)])).code).toBe(
+        "confidential_setup_transaction_invalid"
+      );
+      // Twelve of the plan's own and more than a wallet can add are too many in all.
+      expect(
+        failureOf(setupInput([...tenAdded, guard(2), ...ownInstructions(12)])).code
+      ).toBe("confidential_setup_transaction_invalid");
+    });
+
+    it("refuses additions beyond what the browser accepts, with a code and a log detail for each", () => {
+      const refused: Array<[string, Instruction[], string, string]> = [
+        ["accounts on a Compute Budget instruction", [{ ...limit(200_000), accountIndices: [1] }, ...plan()],
+          "sponsored_wallet_instruction_denied", "references accounts"],
+        ["a Compute Budget instruction that is not a limit or price",
+          [{ programAddressIndex: COMPUTE_BUDGET, accountIndices: [], data: Uint8Array.of(1, 0, 0, 1, 0) }, ...plan()],
+          "sponsored_wallet_instruction_denied", "not a compute-unit limit or price"],
+        ["a second compute-unit limit", [limit(100_000), limit(200_000), ...plan()],
+          "sponsored_wallet_instruction_denied", "more than one"],
+        ["Lighthouse MemoryWrite", [...plan(), guard(0)],
+          "sponsored_wallet_instruction_denied", "Lighthouse instruction 0"],
+        ["Lighthouse MemoryClose", [...plan(), guard(1)],
+          "sponsored_wallet_instruction_denied", "Lighthouse instruction 1"],
+        ["a priority fee above the cap", [limit(1_400_000), price(1_000_000_000n), ...plan()],
+          "sponsored_wallet_priority_fee_denied", "priority fee"],
+        ["eleven added instructions", [limit(1), price(1n), ...Array.from({ length: 9 }, () => guard(2)), ...plan()],
+          "sponsored_wallet_instruction_denied", "added 11 instructions"]
+      ];
+      for (const [name, instructions, code, detail] of refused) {
+        const error = failureOf(setupInput(instructions));
+        expect(error.code, name).toBe(code);
+        expect(error.detail, name).toMatch(/^the wallet /);
+        expect(error.detail, name).toContain(detail);
+      }
+    });
+
+    it("lets a check name only a signer that the plan itself needs", () => {
+      // Make the token account (index 2) a signer of the message, as a proof account the plan creates is.
+      const asSigner = (instructions: Instruction[]) => {
+        const input = setupInput(instructions);
+        input.message.header.numSignerAccounts = 3;
+        return input;
+      };
+      const planUsingIt: Instruction = { ...proofOnly(), accountIndices: [2] };
+      expect(() => assertAllowedConfidentialAccountSetupMessage(asSigner([planUsingIt, guard(5, [1, 2])]))).not.toThrow();
+      const error = failureOf(asSigner([proofOnly(), guard(5, [1, 2])]));
+      expect(error.code).toBe("sponsored_wallet_instruction_denied");
+      expect(error.detail).toContain("needs a signature from an account the request does not use");
+    });
+
+    it("does not take wallet-added instructions for the setup itself", () => {
+      expect(failureOf(setupInput([limit(200_000), price(1_000n)])).code).toBe(
+        "confidential_setup_instruction_missing"
+      );
+      expect(failureOf(setupInput([guard(5)])).code).toBe("confidential_setup_instruction_missing");
+    });
+
+    it("still refuses an unknown program next to wallet additions, and names it in the log", () => {
+      const error = failureOf(
+        setupInput([limit(200_000), { programAddressIndex: 3, accountIndices: [], data: Uint8Array.of(1) }, ...plan()])
+      );
+      expect(error.code).toBe("confidential_setup_program_denied");
+      expect(error.detail).toBe(`program ${mint}`);
+    });
   });
 });

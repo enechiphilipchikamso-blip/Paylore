@@ -54,6 +54,15 @@ describe("Gas Tank error messages", () => {
     expect(describeAccountVerificationFailure(null, 409)).toContain("not been verified as finalized");
   });
 
+  it("explains a wallet's refused additions, and says nothing moved, instead of quoting a reference", () => {
+    for (const code of ["sponsored_wallet_instruction_denied", "sponsored_wallet_priority_fee_denied"]) {
+      const text = describeContributorSponsoredError(code, 409);
+      expect(text, code).not.toContain("reference:");
+      expect(text, code).toContain("Your wallet");
+      expect(text, code).toContain("Nothing moved");
+    }
+  });
+
   it("tells contributors to ask an administrator instead of funding the Gas Tank", () => {
     expect(describeContributorSponsoredError("gas_tank_insufficient_balance")).toContain("administrator");
   });

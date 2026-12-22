@@ -14,8 +14,13 @@
 export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 export const COMPUTE_BUDGET_PROGRAM_ID =
   "ComputeBudget111111111111111111111111111111";
+/**
+ * The Lighthouse assertion program wallets add guard instructions for. This is the id in
+ * Lighthouse's own SDK (`lighthouse-sdk`) and Rust client (`lighthouse-sol`); an earlier
+ * copy of it here ended in `Ugs` and so never matched a real Lighthouse instruction.
+ */
 export const LIGHTHOUSE_PROGRAM_ID =
-  "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3Ugs";
+  "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95";
 
 export const GAS_TANK_FUNDING_ALLOWED_EXTRA_PROGRAM_IDS: ReadonlySet<string> =
   new Set([COMPUTE_BUDGET_PROGRAM_ID, LIGHTHOUSE_PROGRAM_ID]);

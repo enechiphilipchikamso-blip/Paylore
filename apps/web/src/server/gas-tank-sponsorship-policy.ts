@@ -4,6 +4,12 @@ import {
   getAddressDecoder,
   getAddressEncoder
 } from "@solana/kit";
+import {
+  MAX_WALLET_ADDED_INSTRUCTIONS,
+  isWalletAdditionProgram,
+  reviewWalletAdditions,
+  type WalletAddedInstruction
+} from "../components/workspace/sponsored-wallet-additions";
 
 export const MAX_SPONSORED_CLAIMS = 2;
 export const MAX_SPONSORED_TRANSACTION_BYTES = 1_232;
@@ -367,6 +373,42 @@ export function compiledAccountRole(message: DecodedSetupMessage, index: number)
 }
 
 /**
+ * Refuses what a wallet added to a sponsored transaction unless it is within
+ * {@link reviewWalletAdditions}: priority-fee instructions below the Gas Tank's limit and
+ * Lighthouse's read-only checks. The browser applies the same review to the same bytes after
+ * the wallet signs, so it refuses what the relay would. `detail` is for the server log only.
+ */
+export function assertAllowedWalletAdditions(
+  added: readonly WalletAddedInstruction[],
+  allowedSigners: ReadonlySet<string>
+): void {
+  const review = reviewWalletAdditions(added, allowedSigners);
+  if (review.ok) return;
+  throw new GasTankSponsorshipPolicyError(
+    review.refusal.kind === "fee"
+      ? "sponsored_wallet_priority_fee_denied"
+      : "sponsored_wallet_instruction_denied",
+    `the wallet ${review.refusal.reason}`
+  );
+}
+
+/**
+ * How many of a message's instructions belong to the plan itself, that is, are not the
+ * priority-fee and guard instructions a wallet may add. Counted before anything else is
+ * read, so a plain over-long message is refused exactly as it was before wallets were
+ * allowed to add instructions.
+ */
+export function countOwnInstructions(message: DecodedSetupMessage): number {
+  return message.instructions.filter((instruction) => {
+    const program = message.staticAccounts[instruction.programAddressIndex];
+    return program === undefined || !isWalletAdditionProgram(program);
+  }).length;
+}
+
+/** Instructions the setup plan itself may carry; wallet-added ones are counted separately. */
+const MAX_SETUP_INSTRUCTIONS = 12;
+
+/**
  * Accepts only a narrow Token-2022 confidential-account initialization plan.
  * The transaction's owner signature and fee payer are verified separately by the relay.
  */
@@ -383,7 +425,8 @@ export function assertAllowedConfidentialAccountSetupMessage(input: {
     message.version !== 0 ||
     message.addressTableLookups?.length ||
     message.instructions.length < 1 ||
-    message.instructions.length > 12 ||
+    message.instructions.length > MAX_SETUP_INSTRUCTIONS + MAX_WALLET_ADDED_INSTRUCTIONS ||
+    countOwnInstructions(message) > MAX_SETUP_INSTRUCTIONS ||
     message.staticAccounts[0] !== input.feePayerAddress
   ) {
     throw new GasTankSponsorshipPolicyError("confidential_setup_transaction_invalid");
@@ -416,6 +459,9 @@ export function assertAllowedConfidentialAccountSetupMessage(input: {
   let systemRentLamports = 0n;
   let hasActionableSetupInstruction = false;
   let hasAssociatedTokenCreation = false;
+  const walletAdded: WalletAddedInstruction[] = [];
+  /** Accounts the plan's own instructions need a signature from; a wallet's guard may name only these. */
+  const ownSigners = new Set<string>([input.feePayerAddress, input.ownerAddress]);
   const addressDecoder = getAddressDecoder();
 
   for (const instruction of message.instructions) {
@@ -433,6 +479,28 @@ export function assertAllowedConfidentialAccountSetupMessage(input: {
     const programAddress = addressAt(instruction.programAddressIndex);
     const accounts = accountIndices;
     const data = instructionData;
+
+    // Priority-fee and guard instructions a wallet adds around the plan; they are judged
+    // together once the plan's own instructions have been checked.
+    if (isWalletAdditionProgram(programAddress)) {
+      if (accounts.some((index) => !Number.isInteger(index) || index < 0 ||
+                                   index >= message.staticAccounts.length)) {
+        throw new GasTankSponsorshipPolicyError("confidential_setup_instruction_invalid");
+      }
+      walletAdded.push({
+        programAddress,
+        accounts: accounts.map((index) => ({
+          address: addressAt(index),
+          signer: roleAt(index).signer
+        })),
+        data
+      });
+      continue;
+    }
+    for (const index of accounts) {
+      const account = addressAt(index);
+      if (account !== undefined && roleAt(index).signer) ownSigners.add(account);
+    }
 
     if (programAddress === MEMO_PROGRAM_ADDRESS) {
       if (accounts.length !== 1 ||
@@ -534,9 +602,13 @@ export function assertAllowedConfidentialAccountSetupMessage(input: {
       throw new GasTankSponsorshipPolicyError("confidential_setup_proof_instruction_denied");
     }
 
-    throw new GasTankSponsorshipPolicyError("confidential_setup_program_denied");
+    throw new GasTankSponsorshipPolicyError(
+      "confidential_setup_program_denied",
+      `program ${programAddress}`
+    );
   }
 
+  assertAllowedWalletAdditions(walletAdded, ownSigners);
   if (!hasActionableSetupInstruction) {
     throw new GasTankSponsorshipPolicyError("confidential_setup_instruction_missing");
   }

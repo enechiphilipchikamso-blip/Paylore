@@ -252,7 +252,8 @@ async function executePlan(
         });
         const originalDecoded = getTransactionDecoder().decode(transaction);
         const signedDecoded = getTransactionDecoder().decode(signed.signedTransaction);
-        // Only a refreshed blockhash is accepted; any other change throws here.
+        // A refreshed blockhash and the priority-fee and guard instructions wallets add
+        // are accepted; any other change throws here, naming what changed.
         assertWalletKeptSponsoredMessage(
           Uint8Array.from(originalDecoded.messageBytes),
           Uint8Array.from(signedDecoded.messageBytes)

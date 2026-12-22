@@ -73,7 +73,7 @@ function mutate(
   };
   edit(copy);
   return {
-    wireBytes: transaction.wireBytes,
+    ...transaction,
     message: { ...transaction.message, ...copy }
   };
 }
