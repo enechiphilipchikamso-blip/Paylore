@@ -1,7 +1,7 @@
 /**
  * The instruction plans for the contributor actions the workspace Gas Tank pays
- * for: emptying and closing a confidential account, and a confidential
- * withdrawal. The browser executes these and the relay allowlist tests compile
+ * for: emptying and closing a confidential account, applying the pending balance,
+ * and a confidential withdrawal. The browser executes these and the relay allowlist tests compile
  * them, so the two cannot drift apart.
  *
  * In every plan the Gas Tank is a placeholder signer: it pays the network fee and
@@ -10,6 +10,7 @@
  * contributor.
  */
 import {
+  getApplyConfidentialPendingBalanceInstructionFromToken,
   getConfidentialWithdrawWithRecordInstructionPlan,
   getEmptyConfidentialTransferAccountInstructionPlan
 } from "@solana-program/token-2022/confidential";
@@ -18,6 +19,7 @@ import { createNoopSigner, type Address, type InstructionPlan } from "@solana/ki
 
 type EmptyInput = Parameters<typeof getEmptyConfidentialTransferAccountInstructionPlan>[0];
 type WithdrawInput = Parameters<typeof getConfidentialWithdrawWithRecordInstructionPlan>[0];
+type ApplyInput = Parameters<typeof getApplyConfidentialPendingBalanceInstructionFromToken>[0];
 
 /** Proves the available balance is zero so the account can be closed. */
 export function buildSponsoredEmptyAccountPlan(
@@ -67,4 +69,25 @@ export function buildSponsoredWithdrawPlan(
     payer: gasTankSigner,
     recordAuthority: gasTankSigner
   });
+}
+
+/**
+ * Moves the pending confidential balance into the available balance, which a withdrawal
+ * needs. The plan is one instruction signed only by the contributor, so the same plan is
+ * used whoever pays the network fee: the Gas Tank (the relay allows exactly this one
+ * instruction, alone, on the contributor's own confidential account) or, when the Gas Tank
+ * cannot pay and the contributor chose it, the contributor's own wallet.
+ */
+export function buildApplyPendingBalancePlan(
+  input: Omit<ApplyInput, "authority"> & { owner: Address }
+): InstructionPlan {
+  const { owner, ...rest } = input;
+  return {
+    kind: "single",
+    planType: "instructionPlan",
+    instruction: getApplyConfidentialPendingBalanceInstructionFromToken({
+      ...rest,
+      authority: createNoopSigner(owner)
+    })
+  };
 }

@@ -1,102 +1,117 @@
 import { describe, expect, it } from "vitest";
-import { describeContributorClaimPending, getClaimAndCashOutOutcome } from "./claim-and-cash-out-outcome";
+import { describeClaimRunOutcome } from "./claim-and-cash-out-outcome";
+import type { ClaimEnding } from "./claim-runner";
 
-describe("Claim & Cash Out outcome copy", () => {
-  it("reports success only for fully reconciled allocations", () => {
-    expect(getClaimAndCashOutOutcome({
-      settled: 2, pending: 0, failed: 0, cleanupPending: 0, stateConflict: false
-    })).toEqual({
-      state: "success",
-      text: "2 confidential payroll allocation(s) transferred and reconciled. Apply pending credits before withdrawing; public cash-out is a separate action."
-    });
-  });
-
-  it("does not describe a state conflict as paid and explains retry is unsafe", () => {
-    expect(getClaimAndCashOutOutcome({
-      settled: 0, pending: 0, failed: 0, cleanupPending: 0, stateConflict: true
-    })).toMatchObject({
-      state: "error",
-      text: expect.stringContaining("No second transfer was attempted")
-    });
-  });
-
-  it("distinguishes partial completion from an entirely failed run", () => {
-    expect(getClaimAndCashOutOutcome({
-      settled: 1, pending: 0, failed: 1, cleanupPending: 0, stateConflict: false
-    })).toMatchObject({ state: "partial", text: expect.stringContaining("1 allocation(s) settled; 1 need attention.") });
-    expect(getClaimAndCashOutOutcome({
-      settled: 0, pending: 0, failed: 1, cleanupPending: 0, stateConflict: false
-    })).toMatchObject({ state: "error" });
-  });
-
-  it("still reports allocations awaiting finality when others failed", () => {
-    expect(getClaimAndCashOutOutcome({
-      settled: 0, pending: 2, failed: 1, cleanupPending: 0, stateConflict: false,
-      failureReason: "The Gas Tank needs SOL."
-    })).toMatchObject({
-      state: "error",
-      text: expect.stringContaining("2 more await finality or retry")
-    });
-  });
-
-  it("keeps finality and proof-context cleanup pending separate from success", () => {
-    expect(getClaimAndCashOutOutcome({
-      settled: 1, pending: 2, failed: 0, cleanupPending: 1, stateConflict: false
-    })).toEqual({
-      state: "partial",
-      text: "1 allocation(s) settled; 2 await finality or retry, and 1 need proof-context cleanup."
-    });
-  });
-
-  it("includes the request failure reason when claim finality is unknown", () => {
-    expect(getClaimAndCashOutOutcome({
-      settled: 0,
-      pending: 1,
-      failed: 0,
-      cleanupPending: 0,
-      stateConflict: false,
-      pendingReason: "Payroll claim failed: RPC request timed out"
-    })).toMatchObject({
-      state: "partial",
-      text: expect.stringContaining("Reason: Payroll claim failed: RPC request timed out")
-    });
-  });
+const usdc = (baseUnits: bigint) => (Number(baseUnits) / 1_000_000).toString();
+const settled = (amountBaseUnits: string | null = "10000000", cleanupPending = false): ClaimEnding => ({
+  kind: "settled", allocationId: "a", amountBaseUnits, cleanupPending
 });
 
-describe("describeContributorClaimPending", () => {
-  it("tells the contributor a rolled-back claim moved no funds and can simply be retried", () => {
-    expect(describeContributorClaimPending("retry_ready")).toContain("no payout reached your account");
-    for (const stage of ["rollback_cleanup_pending", "rollback_release_pending"]) {
-      const text = describeContributorClaimPending("pending", stage) ?? "";
-      expect(text).toContain("rolled back");
-      expect(text).toContain("select Claim again");
-      expect(text).not.toMatch(/funded|finality/i);
-    }
+describe("describeClaimRunOutcome", () => {
+  it("says what was claimed and what comes next", () => {
+    const outcome = describeClaimRunOutcome({ endings: [settled()], stopped: false }, usdc);
+    expect(outcome.state).toBe("success");
+    expect(outcome.text).toBe(
+      "Claimed 10 wrapped USDC from 1 payroll allocation. It is now pending in your confidential account. Next: check your balances, then apply the pending balance in Step 2."
+    );
   });
 
-  it("warns against a second payout only when a transfer may be on the network", () => {
-    for (const stage of ["transfer_unconfirmed", "transfer_outcome_unknown", "balances_unverified"]) {
-      expect(describeContributorClaimPending("pending", stage)).toContain("Do not start another payout");
-    }
-    expect(describeContributorClaimPending("pending", "proof_setup_unconfirmed")).toContain("Nothing has been transferred yet");
+  it("adds the amounts of every claimed allocation and pluralizes", () => {
+    const outcome = describeClaimRunOutcome({
+      endings: [settled("1250000"), { ...settled("2000000"), allocationId: "b" }],
+      stopped: false
+    }, usdc);
+    expect(outcome.text).toContain("Claimed 3.25 wrapped USDC from 2 payroll allocations.");
   });
 
-  it("explains a funded escrow with unfinished cleanup and a concurrent settlement", () => {
-    expect(describeContributorClaimPending("pending", "proof_cleanup_pending")).toContain("final cleanup");
-    expect(describeContributorClaimPending("pending", "funding_in_progress")).toContain("still running");
+  it("still reports a claim whose amount the server did not state", () => {
+    const outcome = describeClaimRunOutcome({ endings: [settled(null)], stopped: false }, usdc);
+    expect(outcome.state).toBe("success");
+    expect(outcome.text).toContain("Claimed 1 payroll allocation. It is now pending in your confidential account.");
   });
 
-  it("gives no reason when the server named none", () => {
-    expect(describeContributorClaimPending("pending")).toBeNull();
-    expect(describeContributorClaimPending("pending", "something_new")).toBeNull();
-  });
-
-  it("feeds the outcome text for a pending claim", () => {
-    const outcome = getClaimAndCashOutOutcome({
-      settled: 0, pending: 1, failed: 0, cleanupPending: 0, stateConflict: false,
-      pendingReason: describeContributorClaimPending("retry_ready")
-    });
+  it("explains an unfinished claim once, as safe and resumable", () => {
+    const outcome = describeClaimRunOutcome({
+      endings: [{ kind: "unfinished", allocationId: "a", reason: "time_limit" }],
+      stopped: false
+    }, usdc);
     expect(outcome.state).toBe("partial");
-    expect(outcome.text).toContain("Select Claim again.");
+    expect(outcome.text).toContain("taking longer than usual");
+    expect(outcome.text).toContain("Nothing was lost and nothing is paid twice");
+    expect(outcome.text).toContain("Continue claim");
+  });
+
+  it("gives every unfinished reason its own explanation", () => {
+    const texts = (["time_limit", "attempt_limit", "rolled_back_repeatedly", "interrupted", "busy"] as const).map((reason) =>
+      describeClaimRunOutcome({ endings: [{ kind: "unfinished", allocationId: "a", reason }], stopped: false }, usdc).text
+    );
+    expect(new Set(texts).size).toBe(5);
+    for (const text of texts) expect(text).not.toMatch(/select claim again|claim again/i);
+  });
+
+  it("keeps what was paid visible when a later allocation fails", () => {
+    const outcome = describeClaimRunOutcome({
+      endings: [settled("1000000"), { kind: "failed", allocationId: "b", message: "Reason." }],
+      stopped: false
+    }, usdc);
+    expect(outcome.state).toBe("partial");
+    expect(outcome.text).toContain("Claimed 1 wrapped USDC");
+    expect(outcome.text).toContain("1 allocation needs attention. Reason.");
+  });
+
+  it("reports a failure with nothing paid as an error", () => {
+    const outcome = describeClaimRunOutcome({
+      endings: [{ kind: "failed", allocationId: "a", message: "The Gas Tank needs SOL." }],
+      stopped: false
+    }, usdc);
+    expect(outcome).toEqual({ state: "error", text: "1 allocation needs attention. The Gas Tank needs SOL." });
+  });
+
+  it("reports a conflict as needing an administrator, with no second transfer", () => {
+    const outcome = describeClaimRunOutcome({ endings: [{ kind: "state_conflict", allocationId: "a" }], stopped: false }, usdc);
+    expect(outcome.state).toBe("error");
+    expect(outcome.text).toContain("no second transfer was attempted");
+  });
+
+  it("describes a run the contributor stopped", () => {
+    const outcome = describeClaimRunOutcome({ endings: [], stopped: true }, usdc);
+    expect(outcome.state).toBe("partial");
+    expect(outcome.text).toContain("You stopped waiting");
+  });
+
+  it("does not call a claim with leftover proof accounts a clean success", () => {
+    const outcome = describeClaimRunOutcome({ endings: [settled("1000000", true)], stopped: false }, usdc);
+    expect(outcome.state).toBe("partial");
+    expect(outcome.text).toContain("temporary proof accounts");
+  });
+
+  it("says plainly when there was nothing to claim", () => {
+    expect(describeClaimRunOutcome({ endings: [], stopped: false }, usdc)).toEqual({
+      state: "partial",
+      text: "There is nothing to claim for this wallet right now."
+    });
+  });
+
+  it("explains allocations that payroll has not committed on Solana yet, alone or beside a claim", () => {
+    const alone = describeClaimRunOutcome({ endings: [], stopped: false }, usdc, { notCommitted: 2 });
+    expect(alone.state).toBe("partial");
+    expect(alone.text).toContain("2 payroll allocations cannot be claimed yet");
+    expect(alone.text).toContain("Ask a workspace administrator");
+
+    const beside = describeClaimRunOutcome({ endings: [settled()], stopped: false }, usdc, { notCommitted: 1 });
+    expect(beside.state).toBe("partial");
+    expect(beside.text).toContain("Claimed 10 wrapped USDC");
+    expect(beside.text).toContain("1 payroll allocation cannot be claimed yet because payroll has not finished committing it");
+  });
+
+  it("never tells the contributor to press a button that no longer exists", () => {
+    const texts = [
+      describeClaimRunOutcome({ endings: [settled()], stopped: false }, usdc).text,
+      describeClaimRunOutcome({ endings: [{ kind: "unfinished", allocationId: "a", reason: "busy" }], stopped: false }, usdc).text,
+      describeClaimRunOutcome({ endings: [], stopped: true }, usdc).text
+    ];
+    for (const text of texts) {
+      expect(text).not.toMatch(/Claim & Cash Out|Claim &amp; Cash Out/);
+    }
   });
 });

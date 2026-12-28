@@ -20,6 +20,7 @@ import {
 } from "./sponsored-authorization-memos";
 import {
   TOKEN_2022_PROGRAM_ADDRESS,
+  buildApplyFixture,
   buildCloseFixture,
   buildSetupFixture,
   buildUnwrapFixture,
@@ -338,6 +339,101 @@ describe("real SDK plans through the sponsorship allowlists", () => {
       };
       expect(() => check("contributor_cash_out", fixture.context, fixture.transactions[0]!, wrongDestination))
         .toThrow("sponsored_unwrap_instruction_denied");
+    });
+
+    describe("applying the pending balance", () => {
+      const isApply = (data: Uint8Array) => data[0] === 27 && data[1] === 8;
+
+      it("accepts the sponsored apply the browser really produces, as a transaction of its own", async () => {
+        const fixture = await buildApplyFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+        expect(fixture.transactions).toHaveLength(1);
+        const transaction = fixture.transactions[0]!;
+        expect(transaction.wireBytes).toBeLessThanOrEqual(MAX_SPONSORED_TRANSACTION_BYTES);
+        expect(indexOfInstruction(transaction, TOKEN_2022_PROGRAM_ADDRESS, isApply)).toBeGreaterThanOrEqual(0);
+        const verdict = check("contributor_cash_out", fixture.context, transaction);
+        expect([...verdict.actions]).toEqual(["apply_pending_balance"]);
+        // The Gas Tank pays only the network fee: no temporary account, no rent at stake.
+        expect(verdict.reservedRentLamports).toBe(0n);
+        expect(listContributorProofAccountCreations(transaction.message, fixture.context.gasTank.address)).toEqual([]);
+        // The Gas Tank is in no instruction at all, so it is never an authority, source or destination.
+        for (const instruction of transaction.message.instructions) {
+          expect(instruction.accountIndices ?? []).not.toContain(0);
+        }
+      });
+
+      it("is not part of the CloseAccount family", async () => {
+        const fixture = await buildApplyFixture(CONFIDENTIAL_ACCOUNT_CLOSE_AUTHORIZATION_MEMO);
+        expect(() => check("confidential_account_close", fixture.context, fixture.transactions[0]!))
+          .toThrow("sponsored_token_instruction_denied");
+      });
+
+      it("rejects an apply aimed at another token account", async () => {
+        const fixture = await buildApplyFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+        expect(() => assertAllowedContributorSponsoredMessage({
+          family: "contributor_cash_out",
+          message: fixture.transactions[0]!.message,
+          ...ids(fixture.context),
+          tokenAccountAddress: "11111111111111111111111111111112"
+        })).toThrow("sponsored_token_instruction_denied");
+      });
+
+      it("rejects an apply that the contributor does not sign as the account owner", async () => {
+        const fixture = await buildApplyFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+        const transaction = fixture.transactions[0]!;
+        const target = indexOfInstruction(transaction, TOKEN_2022_PROGRAM_ADDRESS, isApply);
+        // The authority becomes the Gas Tank (account index 0) instead of the contributor.
+        const gasTankAsAuthority = mutate(transaction, (message) => {
+          message.instructions[target]!.accountIndices![1] = 0;
+        });
+        expect(() => check("contributor_cash_out", fixture.context, gasTankAsAuthority))
+          .toThrow("sponsored_token_instruction_denied");
+      });
+
+      it("rejects an apply with extra accounts or data", async () => {
+        const fixture = await buildApplyFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+        const transaction = fixture.transactions[0]!;
+        const target = indexOfInstruction(transaction, TOKEN_2022_PROGRAM_ADDRESS, isApply);
+        const extraAccount = mutate(transaction, (message) => {
+          message.instructions[target]!.accountIndices!.push(0);
+        });
+        expect(() => check("contributor_cash_out", fixture.context, extraAccount))
+          .toThrow("sponsored_token_instruction_denied");
+        const longerData = mutate(transaction, (message) => {
+          const data = message.instructions[target]!.data!;
+          const extended = new Uint8Array(data.length + 1);
+          extended.set(data);
+          message.instructions[target]!.data = extended;
+        });
+        expect(() => check("contributor_cash_out", fixture.context, longerData))
+          .toThrow("sponsored_token_instruction_denied");
+      });
+
+      it("never lets an apply share a transaction with a withdrawal, proof accounts or an unwrap", async () => {
+        const apply = await buildApplyFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+        const withdraw = await buildWithdrawFixture(CONTRIBUTOR_CASH_OUT_AUTHORIZATION_MEMO);
+        const applyTransaction = apply.transactions[0]!;
+        const applyInstruction = applyTransaction.message.instructions[
+          indexOfInstruction(applyTransaction, TOKEN_2022_PROGRAM_ADDRESS, isApply)
+        ]!;
+        const withdrawTransaction = withdraw.transactions.find((transaction) =>
+          indexOfInstruction(transaction, TOKEN_2022_PROGRAM_ADDRESS, (data) => data[0] === 27 && data[1] === 6) >= 0
+        )!;
+        // The same signing keys and token account, so only the combination is what is refused.
+        expect(() => assertAllowedContributorSponsoredMessage({
+          family: "contributor_cash_out",
+          message: mutate(withdrawTransaction, (message) => {
+            const tokenIndex = message.staticAccounts.indexOf(withdraw.context.token);
+            const ownerIndex = message.staticAccounts.indexOf(withdraw.context.owner.address);
+            const programIndex = message.staticAccounts.indexOf(TOKEN_2022_PROGRAM_ADDRESS);
+            message.instructions.push({
+              programAddressIndex: programIndex,
+              accountIndices: [tokenIndex, ownerIndex],
+              data: Uint8Array.from(applyInstruction.data as ArrayLike<number>)
+            });
+          }).message,
+          ...ids(withdraw.context)
+        })).toThrow("sponsored_token_instruction_denied");
+      });
     });
 
     it("rejects a withdrawal whose instruction offsets would read a proof from a sibling instruction", async () => {

@@ -18,12 +18,40 @@ export function isClaimableAllocation(status: string): boolean {
   return status === "unclaimed" || status === "settlement_pending";
 }
 
-export function describeContributorAllocation(allocation: ContributorAllocationView): {
+/**
+ * Claimable by status and with a finalized Claim account on Solana, which is what the server needs
+ * to settle it. An allocation recorded without one cannot be claimed yet, whatever its status says.
+ */
+export function canClaimNow(
+  allocation: Pick<ContributorAllocationView, "status" | "claimAddress" | "transactionSignature">
+): boolean {
+  return isClaimableAllocation(allocation.status) && Boolean(allocation.claimAddress && allocation.transactionSignature);
+}
+
+/**
+ * What a contributor reads for one allocation. The labels follow where the money is, not the
+ * server's internal lock: "Ready to claim" (nothing paid), "Claim in progress" (a claim was
+ * started and is not finished) and "Claimed" (paid into the confidential account).
+ *
+ * `claiming` is set while this page is itself carrying the claim, so the row says so even
+ * before the server's recorded status catches up.
+ */
+export function describeContributorAllocation(
+  allocation: ContributorAllocationView,
+  options: { claiming?: boolean } = {}
+): {
   label: string;
   tone: AllocationTone;
   detail: string;
 } {
   const claimCreated = Boolean(allocation.claimAddress && allocation.transactionSignature);
+  if (options.claiming && isClaimableAllocation(allocation.status) && claimCreated) {
+    return {
+      label: "Claim in progress",
+      tone: "partial",
+      detail: "Paylore is claiming this now. Keep this page open. Nothing is paid twice."
+    };
+  }
   switch (allocation.status) {
     case "draft":
       return {
@@ -33,7 +61,7 @@ export function describeContributorAllocation(allocation: ContributorAllocationV
       };
     case "unclaimed":
       return claimCreated
-        ? { label: "Ready to claim", tone: "partial", detail: "Unclaimed — no transfer recorded" }
+        ? { label: "Ready to claim", tone: "partial", detail: "Not claimed yet. No money has moved." }
         : {
             label: "Awaiting commitment",
             tone: "neutral",
@@ -41,14 +69,14 @@ export function describeContributorAllocation(allocation: ContributorAllocationV
           };
     case "settlement_pending":
       return {
-        label: "Settlement pending",
+        label: "Claim in progress",
         tone: "partial",
         detail: allocation.settlementSignature
-          ? "Your claim transaction was submitted and is waiting for the network to finalize it. Claim again to verify it."
-          : "Your claim is being prepared and no payout transaction is recorded yet, so nothing has been paid. Claim again to continue it."
+          ? "A payout transaction was sent and is waiting for the Solana network to finalize it. Select Continue claim and Paylore verifies it. It is never sent twice."
+          : "A claim was started but no payout has been sent, so nothing has been paid. Select Continue claim to finish it."
       };
     case "claimed":
-      return { label: "Settled", tone: "success", detail: "Settled" };
+      return { label: "Claimed", tone: "success", detail: "Paid into your confidential account" };
     case "recovery_pending":
       return {
         label: "Recovery pending",
@@ -56,7 +84,7 @@ export function describeContributorAllocation(allocation: ContributorAllocationV
         detail: "Your administrator is recovering this allocation."
       };
     case "recovered":
-      return { label: "Recovered", tone: "neutral", detail: "Recovered" };
+      return { label: "Recovered", tone: "neutral", detail: "Recovered by your organization" };
     case "cancelled":
       return {
         label: "Cancelled",

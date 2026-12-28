@@ -326,6 +326,10 @@ export const CONTRIBUTOR_SPONSORSHIP_UNAVAILABLE_MESSAGE =
 export const CASH_OUT_OWN_WALLET_FALLBACK_MESSAGE =
   "Workspace sponsorship is unavailable or has insufficient SOL. You can pay the network fee with your connected wallet to continue.";
 
+/** Said before anything is signed, when the contributor chose to pay a cash-out step but holds no SOL for it. */
+export const OWN_WALLET_NO_SOL_FOR_FEE_MESSAGE =
+  "Your connected wallet does not have enough SOL to pay the network fee. No transaction was submitted. Add a small amount of SOL to this wallet (on devnet, from the Solana faucet) or ask a workspace administrator to fund the workspace Gas Tank, then try again.";
+
 /**
  * Same choice for the unwrap, which can also create the contributor's Circle-USDC token account.
  * The own wallet then pays everything the workspace would have: the network fee and, only if that

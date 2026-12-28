@@ -143,6 +143,99 @@ describe("non-financial workspace ledger outcomes", () => {
       now
     })).resolves.toEqual({ status: "conflict" });
   });
+
+  it("treats a replayed settlement outcome that carries no errorCode as a duplicate, not a conflict", async () => {
+    // The claim route records `pending`, `retry_ready`, `workspace_busy` and
+    // `state_conflict` results with metadata { runId, outcome, warning? } and no
+    // errorCode. A second identical attempt used to compare the stored (absent)
+    // errorCode with the input's null and report a conflict, which the contributor
+    // saw as "The outcome of this confidential transfer could not be recorded".
+    const storedRow = {
+      category: "payroll",
+      entryType: "claim_settlement_retry_ready",
+      status: "failed",
+      referenceType: "payroll_allocation",
+      referenceId: "allocation-a",
+      transactionSignature: null,
+      metadata: {
+        runId: "run-a",
+        outcome: "retry_ready",
+        warning: "The transfer was not confirmed.",
+        financialValueVerified: false,
+        amountOmittedReason: "non_financial_outcome"
+      }
+    };
+    const replay = fakeDatabase([[storedRow]], [[]]);
+    await expect(recordWorkspaceNonFinancialOutcome(replay.db, {
+      workspaceId: "workspace-a",
+      idempotencyKey: "payroll-settlement-outcome:allocation-a:retry_ready:unsubmitted",
+      category: "payroll",
+      entryType: "claim_settlement_retry_ready",
+      status: "failed",
+      referenceType: "payroll_allocation",
+      referenceId: "allocation-a",
+      transactionSignature: null,
+      metadata: {
+        runId: "run-a",
+        outcome: "retry_ready",
+        warning: "The same step timed out again."
+      },
+      now
+    })).resolves.toEqual({ status: "duplicate" });
+
+    const nullCode = fakeDatabase([[storedRow]], [[]]);
+    await expect(recordWorkspaceNonFinancialOutcome(nullCode.db, {
+      workspaceId: "workspace-a",
+      idempotencyKey: "payroll-settlement-outcome:allocation-a:retry_ready:unsubmitted",
+      category: "payroll",
+      entryType: "claim_settlement_retry_ready",
+      status: "failed",
+      referenceType: "payroll_allocation",
+      referenceId: "allocation-a",
+      transactionSignature: null,
+      metadata: { runId: "run-a", outcome: "retry_ready", errorCode: null },
+      now
+    })).resolves.toEqual({ status: "duplicate" });
+  });
+
+  it("still reports a conflict when the same key replays with a different outcome or error code", async () => {
+    const storedRow = {
+      category: "payroll",
+      entryType: "claim_settlement_pending",
+      status: "pending",
+      referenceType: "payroll_allocation",
+      referenceId: "allocation-a",
+      transactionSignature: null,
+      metadata: { runId: "run-a", outcome: "pending" }
+    };
+    const differentOutcome = fakeDatabase([[storedRow]], [[]]);
+    await expect(recordWorkspaceNonFinancialOutcome(differentOutcome.db, {
+      workspaceId: "workspace-a",
+      idempotencyKey: "payroll-settlement-outcome:allocation-a:pending:unsubmitted",
+      category: "payroll",
+      entryType: "claim_settlement_pending",
+      status: "pending",
+      referenceType: "payroll_allocation",
+      referenceId: "allocation-a",
+      transactionSignature: null,
+      metadata: { runId: "run-a", outcome: "retry_ready" },
+      now
+    })).resolves.toEqual({ status: "conflict" });
+
+    const unexpectedCode = fakeDatabase([[storedRow]], [[]]);
+    await expect(recordWorkspaceNonFinancialOutcome(unexpectedCode.db, {
+      workspaceId: "workspace-a",
+      idempotencyKey: "payroll-settlement-outcome:allocation-a:pending:unsubmitted",
+      category: "payroll",
+      entryType: "claim_settlement_pending",
+      status: "pending",
+      referenceType: "payroll_allocation",
+      referenceId: "allocation-a",
+      transactionSignature: null,
+      metadata: { runId: "run-a", outcome: "pending", errorCode: "reserve_failed" },
+      now
+    })).resolves.toEqual({ status: "conflict" });
+  });
 });
 
 describe("verified public cash-out ledger entries", () => {

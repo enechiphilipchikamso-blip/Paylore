@@ -6476,8 +6476,12 @@ export async function recordWorkspaceNonFinancialOutcome(
       existing.referenceType === (input.referenceType ?? null) &&
       existing.referenceId === (input.referenceId ?? null) &&
       existing.transactionSignature === (input.transactionSignature ?? null) &&
-      existingMetadata?.outcome === (input.metadata.outcome ?? null) &&
-      existingMetadata?.errorCode === (input.metadata.errorCode ?? null);
+      // An absent field and a null field are the same recorded value. Payroll
+      // settlement outcomes (pending, retry_ready) carry no errorCode at all, so
+      // comparing a stored undefined with the input's null would report every
+      // honest replay of the same outcome as a conflict.
+      (existingMetadata?.outcome ?? null) === (input.metadata.outcome ?? null) &&
+      (existingMetadata?.errorCode ?? null) === (input.metadata.errorCode ?? null);
     return replayMatches ? { status: "duplicate" as const } : { status: "conflict" as const };
   });
 }

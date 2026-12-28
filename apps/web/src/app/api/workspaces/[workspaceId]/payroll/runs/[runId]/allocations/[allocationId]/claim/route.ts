@@ -3,7 +3,7 @@ import { findWorkspaceContributorByWallet, getWorkspaceForUser, getWorkspacePayr
 import { getDatabase } from "../../../../../../../../../../server/db";
 import { clearSessionCookie, getSessionState } from "../../../../../../../../../../server/session";
 import { assertSameOrigin, RequestSecurityError } from "../../../../../../../../../../server/security";
-import { logServerFailure, logServerRejection } from "../../../../../../../../../../server/server-error-log";
+import { logServerFailure, logServerProgress, logServerRejection } from "../../../../../../../../../../server/server-error-log";
 import { PayrollConfidentialSettlementError, settleContributorPayrollAllocation } from "../../../../../../../../../../server/solana/payroll-confidential-settlement";
 import { ArchiveSponsorBudgetError, readArchiveBudgetRemaining } from "../../../../../../../../../../server/archive-sponsor-budget";
 import { notifyArchiveObligationNeedsRenewal } from "../../../../../../../../../../server/archive-obligation-notice";
@@ -88,6 +88,12 @@ export async function POST(request: Request, { params }: RouteContext) {
       }
     }
     let result: Awaited<ReturnType<typeof settleContributorPayrollAllocation>>;
+    // A request the host cuts off at its time limit leaves no result and no error. The
+    // started line without a matching finished line is what identifies that case.
+    const attemptStartedAt = Date.now();
+    logServerProgress("payroll_claim_attempt_started", {
+      workspaceId, runId, allocationId, allocationStatus: allocation.status
+    });
     try {
       result = await settleContributorPayrollAllocation(db, {
         workspaceId, runId, allocationId, contributorId: contributor.id,
@@ -118,6 +124,12 @@ export async function POST(request: Request, { params }: RouteContext) {
       }
       throw error;
     }
+    logServerProgress("payroll_claim_attempt_finished", {
+      workspaceId, runId, allocationId,
+      status: result.status,
+      stage: result.stage ?? null,
+      elapsedMs: Date.now() - attemptStartedAt
+    });
     if (result.status !== "claimed" && result.status !== "already_settled") {
       // A claim that ends without settling is logged with its result so a stuck claim can be traced.
       logServerRejection("payroll_claim_settlement_not_settled", result.status, 200, {

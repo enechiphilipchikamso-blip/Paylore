@@ -7,11 +7,14 @@ import {
 import {
   confidentialAccountCloseSponsorshipUrl,
   ownWalletCanAffordAccountCreation,
+  ownWalletCanPayNetworkFee,
   planUnwrapAccountFunding,
   type CashOutPayer
 } from "./cash-out-fee-payer";
+import { OWN_WALLET_NO_SOL_FOR_FEE_MESSAGE } from "./gas-tank-error-messages";
 import { createSponsoredBaseMessage } from "./sponsored-transaction-planner";
 import {
+  buildApplyPendingBalancePlan,
   buildSponsoredCloseAccountPlan,
   buildSponsoredEmptyAccountPlan,
   buildSponsoredWithdrawPlan
@@ -24,7 +27,6 @@ import {
 import {
   getCreateConfidentialTransferAccountInstructionPlan,
   fetchConfidentialTransferBalance,
-  getApplyConfidentialPendingBalanceInstructionFromToken,
   getConfidentialWithdrawInstructionPlan
 } from "@solana-program/token-2022/confidential";
 import { getConfidentialAccountClosureBlocker } from "./confidential-account-closure-policy";
@@ -547,33 +549,68 @@ export async function closeConfidentialAccount(
   }
 }
 
+/**
+ * Moves the pending confidential balance into the available balance, which a withdrawal needs.
+ * Like every other cash-out step, the workspace Gas Tank pays the network fee first; only when it
+ * cannot does the contributor choose to pay with their own wallet (see `runCashOutWithFeePayerChoice`).
+ * The balances are read again with the same derived keys, so the caller does not need a second
+ * key-derivation signature in the wallet just to show the result.
+ */
 export async function applyConfidentialPendingBalance(
   wallet: Wallet,
   mintAddress: string,
-  tokenAccountAddress: string
-): Promise<string[]> {
+  tokenAccountAddress: string,
+  payer: CashOutPayer
+): Promise<{
+  signatures: string[];
+  balances: { availableBalance: bigint; pendingBalance: bigint; publicBalance: bigint } | null;
+}> {
   const rpc = createSolanaRpc(browserSolanaRpcUrl());
   const owner = address(wallet.account.address);
   const token = address(tokenAccountAddress);
+  if (payer.kind === "contributor_wallet") {
+    const walletBalance = await rpc.getBalance(owner, { commitment: "confirmed" }).send();
+    if (!ownWalletCanPayNetworkFee({ walletLamports: walletBalance.value })) {
+      throw new Error(OWN_WALLET_NO_SOL_FOR_FEE_MESSAGE);
+    }
+  }
   const { keys } = await deriveWalletKeys(wallet);
   const secretKey = ElGamalSecretKey.fromBytes(keys.elgamalKeypair.secretKey);
   const elgamalKeypair = ElGamalKeypair.fromSecretKey(secretKey);
   const aeKey = AeKey.fromBytes(keys.aeKey);
   try {
     const { data: tokenAccount } = await fetchToken(rpc, token);
-    const instruction =
-      getApplyConfidentialPendingBalanceInstructionFromToken({
-        token,
-        tokenAccount,
-        authority: createNoopSigner(owner),
-        elgamalSecretKey: secretKey,
-        aesKey: aeKey
-      });
-    return await executePlan(wallet, {
-      kind: "single",
-      planType: "instructionPlan",
-      instruction
+    const before = await fetchConfidentialTransferBalance({
+      token, rpc, elgamalSecretKey: secretKey, aesKey: aeKey
     });
+    if (before.pendingBalance === 0n) {
+      throw new Error("There is no pending balance to apply. No transaction was submitted.");
+    }
+    const plan = buildApplyPendingBalancePlan({
+      token,
+      tokenAccount,
+      owner,
+      elgamalSecretKey: secretKey,
+      aesKey: aeKey
+    });
+    const signatures = await executePlan(wallet, plan, cashOutSponsorship(payer));
+    try {
+      const { data: after } = await fetchToken(rpc, token);
+      const balances = await fetchConfidentialTransferBalance({
+        token, rpc, elgamalSecretKey: secretKey, aesKey: aeKey
+      });
+      return {
+        signatures,
+        balances: {
+          availableBalance: balances.availableBalance,
+          pendingBalance: balances.pendingBalance,
+          publicBalance: after.amount
+        }
+      };
+    } catch {
+      // The apply is final; only the confirmation read failed. The caller offers a balance check.
+      return { signatures, balances: null };
+    }
   } finally {
     secretKey.free();
     elgamalKeypair.free();

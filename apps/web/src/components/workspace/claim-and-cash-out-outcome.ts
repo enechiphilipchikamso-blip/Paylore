@@ -1,71 +1,89 @@
+import type { ClaimEnding, ClaimRunResult, ClaimUnfinishedReason } from "./claim-runner";
+
+/** One message about one section of the page: what happened, in plain words. */
 export type ClaimAndCashOutOutcome = {
   state: "success" | "error" | "partial";
   text: string;
+  /** A Solana transaction this message is about. It is shown as a link to the Explorer. */
+  signature?: string;
 };
 
-export function getClaimAndCashOutOutcome(input: {
-  settled: number;
-  pending: number;
-  failed: number;
-  cleanupPending: number;
-  stateConflict: boolean;
-  /** Human-readable reason for the first failed allocation, when the server reported one. */
-  failureReason?: string | null;
-  pendingReason?: string | null;
-}): ClaimAndCashOutOutcome {
-  if (input.stateConflict) {
+const UNFINISHED_TEXT: Record<ClaimUnfinishedReason, string> = {
+  time_limit: "The Solana network is taking longer than usual to finalize this claim.",
+  attempt_limit: "This claim needed more steps than one session allows.",
+  rolled_back_repeatedly: "The last attempts could not complete and were rolled back safely.",
+  interrupted: "The connection to Paylore kept getting interrupted.",
+  busy: "Another payroll operation in this workspace is still running."
+};
+
+/**
+ * One stable summary of a finished claim run. It says what was paid, what is still open and what
+ * to do next, and never leaves "pending" unexplained.
+ *
+ * `notCommitted` counts allocations that could not even be tried because payroll has not yet
+ * finalized their Claim account on Solana.
+ */
+export function describeClaimRunOutcome(
+  result: ClaimRunResult,
+  formatAmount: (baseUnits: bigint) => string,
+  options: { notCommitted?: number } = {}
+): ClaimAndCashOutOutcome {
+  const notCommitted = options.notCommitted ?? 0;
+  const settled = result.endings.filter((ending): ending is Extract<ClaimEnding, { kind: "settled" }> => ending.kind === "settled");
+  const failed = result.endings.filter((ending): ending is Extract<ClaimEnding, { kind: "failed" }> => ending.kind === "failed");
+  const unfinished = result.endings.find((ending): ending is Extract<ClaimEnding, { kind: "unfinished" }> => ending.kind === "unfinished");
+  const conflict = result.endings.some((ending) => ending.kind === "state_conflict");
+  const cleanupPending = settled.some((ending) => ending.cleanupPending);
+  const knownAmount = settled.reduce(
+    (total, ending) => total + (ending.amountBaseUnits && /^\d+$/.test(ending.amountBaseUnits) ? BigInt(ending.amountBaseUnits) : 0n),
+    0n
+  );
+  const paid = settled.length === 0
+    ? ""
+    : knownAmount > 0n
+      ? `Claimed ${formatAmount(knownAmount)} wrapped USDC from ${settled.length} payroll allocation${settled.length === 1 ? "" : "s"}. It is now pending in your confidential account. `
+      : `Claimed ${settled.length} payroll allocation${settled.length === 1 ? "" : "s"}. It is now pending in your confidential account. `;
+  const uncommitted = notCommitted > 0
+    ? ` ${notCommitted} payroll allocation${notCommitted === 1 ? " cannot" : "s cannot"} be claimed yet because payroll has not finished committing ${notCommitted === 1 ? "it" : "them"} on Solana. Ask a workspace administrator to finish the payroll run.`
+    : "";
+  const next = settled.length > 0
+    ? "Next: check your balances, then apply the pending balance in Step 2."
+    : "";
+
+  if (conflict) {
     return {
-      state: input.settled ? "partial" : "error",
-      text: "The finalized Claim PDA is no longer UNCLAIMED. No second transfer was attempted; this allocation needs administrator reconciliation before retry."
+      state: settled.length > 0 ? "partial" : "error",
+      text: `${paid}One allocation is no longer claimable on Solana, so no second transfer was attempted. An administrator needs to review it.${uncommitted}`.trim()
     };
   }
-  if (input.failed) {
-    return {
-      state: input.settled ? "partial" : "error",
-      text: `${input.settled} allocation(s) settled; ${input.failed} need attention. Unverified transfers are not shown as complete.` +
-        (input.failureReason ? ` Reason: ${input.failureReason}` : "") +
-        (input.pending ? ` ${input.pending} more await finality or retry; check them before claiming again.` : "")
-    };
-  }
-  if (input.pending || input.cleanupPending) {
+  if (unfinished) {
     return {
       state: "partial",
-      text: `${input.settled} allocation(s) settled; ${input.pending} await finality or retry, and ${input.cleanupPending} need proof-context cleanup.` +
-        (input.pendingReason ? ` Reason: ${input.pendingReason}` : "")
+      text: `${paid}${UNFINISHED_TEXT[unfinished.reason]} Nothing was lost and nothing is paid twice: the claim continues from where it stopped. Select Continue claim when you are ready, or come back later.${uncommitted}`.trim()
+    };
+  }
+  if (failed.length > 0) {
+    return {
+      state: settled.length > 0 ? "partial" : "error",
+      text: `${paid}${failed.length} allocation${failed.length === 1 ? " needs" : "s need"} attention. ${failed[0]!.message}${uncommitted}`.trim()
+    };
+  }
+  if (result.stopped) {
+    return {
+      state: "partial",
+      text: `${paid}You stopped waiting. The claim continues from where it stopped the next time you select Continue claim.${uncommitted}`.trim()
+    };
+  }
+  if (result.endings.length === 0) {
+    return {
+      state: "partial",
+      text: notCommitted > 0
+        ? uncommitted.trim()
+        : "There is nothing to claim for this wallet right now."
     };
   }
   return {
-    state: "success",
-    text: `${input.settled} confidential payroll allocation(s) transferred and reconciled. Apply pending credits before withdrawing; public cash-out is a separate action.`
+    state: cleanupPending || notCommitted > 0 ? "partial" : "success",
+    text: `${paid}${cleanupPending ? "Paylore is still removing temporary proof accounts; that does not affect your pay. " : ""}${next}${uncommitted}`.trim()
   };
-}
-
-/**
- * What a contributor is told when a claim did not settle but nothing is wrong on their side.
- * Each text says whether funds moved and what the next Claim does, so "pending" is never
- * left unexplained and a rolled-back claim is never presented as a stuck transfer.
- */
-export function describeContributorClaimPending(status: string, stage?: unknown): string | null {
-  if (status === "retry_ready") {
-    return "This settlement did not complete and no payout reached your account. Select Claim again.";
-  }
-  switch (stage) {
-    case "rollback_cleanup_pending":
-    case "rollback_release_pending":
-      return "This settlement was rolled back and nothing was transferred. Paylore is finishing the cleanup; select Claim again in a moment.";
-    case "proof_setup_unconfirmed":
-      return "The settlement proofs are awaiting network confirmation. Nothing has been transferred yet; select Claim again shortly.";
-    case "transfer_unconfirmed":
-    case "transfer_outcome_unknown":
-    case "balances_unverified":
-      return "A transfer for this settlement is awaiting network finality. Do not start another payout; select Claim again shortly and Paylore verifies it.";
-    case "proof_cleanup_pending":
-    case "lock_release_pending":
-      return "The funds for this settlement have moved and Paylore is finishing the final cleanup. Select Claim again shortly.";
-    case "claim_settlement_in_progress":
-    case "funding_in_progress":
-      return "Another settlement for this allocation is still running. Select Claim again in a minute.";
-    default:
-      return null;
-  }
 }

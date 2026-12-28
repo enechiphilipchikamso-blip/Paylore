@@ -104,7 +104,7 @@ test.describe("confidential claim performance evidence", () => {
     });
     try {
       await page.goto(process.env.PAYLORE_E2E_SETTLEMENT_URL!);
-      const button = page.getByRole("button", { name: "Claim & Cash Out" });
+      const button = page.getByRole("button", { name: /^(Claim payroll|Continue claim)$/ });
       await expect(button).toBeVisible();
       const before = await page.evaluate(() => ({ time: performance.now(), heap: performance.memory?.usedJSHeapSize ?? null }));
       const responses: Array<{ status: number; timing: string | null; elapsedMs: number }> = [];

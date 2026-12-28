@@ -19,7 +19,8 @@ import {
 
 /**
  * Allowlists for the two contributor-owned sponsored families that run several
- * Gas-Tank-paid transactions: eligible CloseAccount and cash-out.
+ * Gas-Tank-paid transactions: eligible CloseAccount and cash-out (applying the pending
+ * balance, the withdrawal and the optional unwrap).
  *
  * Every transaction the relay signs for the Gas Tank must satisfy all of these:
  *  - the Gas Tank is the fee payer and appears only as the funder, authority or
@@ -40,6 +41,7 @@ import {
 export type ContributorSponsoredFamily = "confidential_account_close" | "contributor_cash_out";
 
 export type ContributorSponsoredAction =
+  | "apply_pending_balance"
   | "create_proof_account"
   | "verify_proof"
   | "close_proof_account"
@@ -68,6 +70,7 @@ const CLASSIC_TOKEN_PROGRAM_ADDRESS = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5
 const TOKEN_2022_CONFIDENTIAL_TRANSFER_EXTENSION = 27;
 const CONFIDENTIAL_EMPTY_ACCOUNT = 4;
 const CONFIDENTIAL_WITHDRAW = 6;
+const CONFIDENTIAL_APPLY_PENDING_BALANCE = 8;
 const TOKEN_2022_CLOSE_ACCOUNT = 9;
 const TOKEN_WRAP_UNWRAP = 2;
 const WRAPPED_USDC_DECIMALS = 6;
@@ -368,6 +371,16 @@ export function assertAllowedContributorSponsoredMessage(input: {
         actions.add("close_account");
         continue;
       }
+      // Applying the pending balance moves value only inside the contributor's own account, so the
+      // Gas Tank pays nothing but the network fee. Only the contributor's recorded confidential
+      // account may be the target, and the contributor must sign as its owner.
+      if (!closeFamily && isConfidentialApplyPendingBalance(bytes) &&
+          accounts.length === 2 &&
+          requireWritable(accounts[0], tokenAccountAddress) &&
+          requireSigner(accounts[1], ownerAddress)) {
+        actions.add("apply_pending_balance");
+        continue;
+      }
       if (!closeFamily && isConfidentialWithdraw(bytes) &&
           accounts.length === 5 &&
           requireWritable(accounts[0], tokenAccountAddress) &&
@@ -435,6 +448,11 @@ export function assertAllowedContributorSponsoredMessage(input: {
   assertAllowedWalletAdditions(walletAdded, new Set([feePayerAddress, ownerAddress, ...created]));
   if (memoCount !== 1) reject("sponsored_memo_instruction_denied");
   if (actions.size === 0) reject("sponsored_instruction_missing");
+  // Applying the pending balance is a transaction of its own. It is never combined with proof
+  // accounts, a withdrawal or an unwrap, so each of those keeps its own reviewed shape.
+  if (actions.has("apply_pending_balance") && actions.size !== 1) {
+    reject("sponsored_token_instruction_denied");
+  }
   // The Gas Tank pays for the Circle-USDC account only as part of an actual unwrap into it, never
   // as a transaction of its own.
   if (actions.has("create_destination_account") && !actions.has("unwrap")) {
@@ -447,6 +465,13 @@ export function assertAllowedContributorSponsoredMessage(input: {
     }
   }
   return { reservedRentLamports: rentLamports, actions };
+}
+
+function isConfidentialApplyPendingBalance(bytes: Uint8Array): boolean {
+  // [27, 8, expected pending balance credit counter u64, new decryptable available balance 36 bytes]
+  return bytes.length === 46 &&
+    bytes[0] === TOKEN_2022_CONFIDENTIAL_TRANSFER_EXTENSION &&
+    bytes[1] === CONFIDENTIAL_APPLY_PENDING_BALANCE;
 }
 
 function isConfidentialWithdraw(bytes: Uint8Array): boolean {

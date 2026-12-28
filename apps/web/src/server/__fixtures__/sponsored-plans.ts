@@ -35,6 +35,7 @@ import {
 } from "@solana-program/token-2022/confidential";
 import { AeKey, ElGamalKeypair } from "@solana/zk-sdk/bundler";
 import {
+  buildApplyPendingBalancePlan,
   buildSponsoredCloseAccountPlan,
   buildSponsoredEmptyAccountPlan,
   buildSponsoredWithdrawPlan
@@ -299,6 +300,27 @@ export async function buildCloseFixture(closeMemo: string) {
     context,
     emptyTransactions: await compileSponsoredPlan({ plan: emptyPlan, context, baseMemo: closeMemo }),
     closeTransactions: await compileSponsoredPlan({ plan: closePlan, context, baseMemo: closeMemo })
+  };
+}
+
+/**
+ * Applying the pending balance exactly as `applyConfidentialPendingBalance` builds it when the
+ * Gas Tank pays: one instruction behind the cash-out memo.
+ */
+export async function buildApplyFixture(cashOutMemo: string) {
+  const context = await createFixtureContext();
+  const elgamal = new ElGamalKeypair();
+  const ae = new AeKey();
+  const plan = buildApplyPendingBalancePlan({
+    token: context.token,
+    tokenAccount: confidentialTokenAccountData({ elgamal, ae, availableBalance: 5_000_000n }),
+    elgamalSecretKey: elgamal.secret(),
+    aesKey: ae,
+    owner: context.owner.address
+  } as never);
+  return {
+    context,
+    transactions: await compileSponsoredPlan({ plan, context, baseMemo: cashOutMemo })
   };
 }
 

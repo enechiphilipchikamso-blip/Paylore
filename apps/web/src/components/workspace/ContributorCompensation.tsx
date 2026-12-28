@@ -1,12 +1,13 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { findAuthenticatedWallet } from "./authenticated-wallet";
 import { LocalDateTime } from "./LocalDateTime";
 import { ensureClaimAndCashOutAccount } from "./claim-and-cash-out-setup";
-import { describeContributorClaimPending, getClaimAndCashOutOutcome } from "./claim-and-cash-out-outcome";
+import { describeClaimRunOutcome, type ClaimAndCashOutOutcome } from "./claim-and-cash-out-outcome";
 import { ClaimAndCashOutStatus } from "./claim-and-cash-out-status";
+import { runClaims, type ClaimHttpResult, type ClaimProgress, type ClaimTarget } from "./claim-runner";
 import { BusyActionButton } from "./BusyActionButton";
 import {
   describeAccountVerificationFailure,
@@ -24,12 +25,22 @@ import {
 import { describeSponsoredFlowError } from "./sponsored-relay-client";
 import { assertConfidentialWithdrawalAvailable } from "./confidential-balance-policy";
 import {
+  canClaimNow,
   describeAmountIssue,
   describeContributorAllocation,
   isClaimableAllocation,
   shortReference,
   summarizeContributorAllocations
 } from "./contributor-allocation-view";
+import {
+  buildJourney,
+  describeClaimButton,
+  describeDeparture,
+  describeNextStep,
+  formatUsdc,
+  parseUsdc,
+  type BalanceView
+} from "./contributor-compensation-view";
 import { solanaExplorerAddressUrl, solanaExplorerTransactionUrl } from "./solana-network";
 
 import {
@@ -50,11 +61,10 @@ type AccountState = {
   closeTransactionSignature: string | null;
 } | null;
 
-type BalanceState = {
-  availableBalance: bigint;
-  pendingBalance: bigint;
-  publicBalance: bigint;
-} | null;
+type BalanceState = BalanceView | null;
+
+/** One message per section of the page, shown inside that section and nowhere else. */
+type SectionMessage = ClaimAndCashOutOutcome | null;
 
 type ContributorBusyAction =
   | "setup"
@@ -80,26 +90,8 @@ type PayrollAllocation = {
   settlementSignature: string | null;
 };
 
-function formatUsdc(baseUnits: bigint): string {
-  const whole = baseUnits / 1_000_000n;
-  const fraction = (baseUnits % 1_000_000n)
-    .toString()
-    .padStart(6, "0")
-    .replace(/0+$/, "");
-  return fraction ? `${whole}.${fraction}` : whole.toString();
-}
-
-function parseUsdc(value: string): bigint {
-  if (!/^(?:0|[1-9]\d*)(?:\.\d{1,6})?$/.test(value)) {
-    throw new Error("Enter a positive USDC amount with up to six decimal places.");
-  }
-  const [whole, fraction = ""] = value.split(".");
-  const amount =
-    BigInt(whole) * 1_000_000n +
-    BigInt((fraction + "000000").slice(0, 6));
-  if (amount <= 0n) throw new Error("Enter a positive USDC amount.");
-  return amount;
-}
+/** Longer than any host allows one request to run, so a hung request ends instead of spinning forever. */
+const CLAIM_REQUEST_TIMEOUT_MS = 90_000;
 
 /** A shortened, copy-friendly reference that opens in the Solana Explorer; the full value stays in the title and URL. */
 function ExplorerLink({ kind, value }: { kind: "tx" | "address"; value: string }) {
@@ -148,15 +140,86 @@ export function ContributorCompensation({
   const [setupSignature, setSetupSignature] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [busyAction, setBusyAction] = useState<ContributorBusyAction | null>(null);
-  const [message, setMessage] = useState<{
-    state: "success" | "error" | "partial";
-    text: string;
-  } | null>(null);
+  const [balanceMessage, setBalanceMessage] = useState<SectionMessage>(null);
+  const [claimMessage, setClaimMessage] = useState<SectionMessage>(null);
+  const [applyMessage, setApplyMessage] = useState<SectionMessage>(null);
+  const [withdrawMessage, setWithdrawMessage] = useState<SectionMessage>(null);
+  const [unwrapMessage, setUnwrapMessage] = useState<SectionMessage>(null);
+  const [departureMessage, setDepartureMessage] = useState<SectionMessage>(null);
+  const [claimProgress, setClaimProgress] = useState<ClaimProgress | null>(null);
+  const [claimStopping, setClaimStopping] = useState(false);
   const [cashOutLedgerRetry, setCashOutLedgerRetry] = useState<{
     kind: "confidential_withdrawal" | "circle_usdc_unwrap";
     signature: string;
     amountBaseUnits: string;
   } | null>(null);
+  const mountedRef = useRef(true);
+  const stopClaimRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const accountReady = currentAccount?.status === "ready";
+
+  // Only allocations the server can actually settle are offered to the claim. One that payroll has
+  // not finished committing on Solana is explained, never attempted and never counted as claimable.
+  const claimTargets: ClaimTarget[] = allocations
+    .filter(canClaimNow)
+    .map((allocation) => ({ id: allocation.id, runId: allocation.runId }));
+  const notCommitted = allocations.filter(
+    (allocation) => isClaimableAllocation(allocation.status) && !canClaimNow(allocation)
+  ).length;
+  const summary = summarizeContributorAllocations(
+    allocations.filter((allocation) => !(isClaimableAllocation(allocation.status) && !canClaimNow(allocation)))
+  );
+  const claimingId = claimProgress ? claimTargets[claimProgress.allocationIndex]?.id ?? null : null;
+  const journey = buildJourney({
+    claimableBaseUnits: summary.claimableBaseUnits,
+    claimableCount: summary.claimableCount,
+    balance
+  });
+  const unwrapAvailable = tokenWrapUnwrapEnabled && Boolean(circleMint);
+  const nextStep = describeNextStep({
+    claimableCount: summary.claimableCount,
+    claimableBaseUnits: summary.claimableBaseUnits,
+    accountReady,
+    balance,
+    unwrapAvailable
+  });
+  const departure = describeDeparture({ hasOpenAllocations, accountReady, balance });
+  const withdrawIssue = balance
+    ? describeAmountIssue({
+        rawAmount: withdrawAmount,
+        maxBaseUnits: balance.availableBalance,
+        maxLabel: `available balance (${formatUsdc(balance.availableBalance)} wrapped USDC)`
+      })
+    : null;
+  const unwrapIssue = balance
+    ? describeAmountIssue({
+        rawAmount: unwrapAmount,
+        maxBaseUnits: balance.publicBalance,
+        maxLabel: `public wrapped-USDC balance (${formatUsdc(balance.publicBalance)} wrapped USDC)`
+      })
+    : null;
+  const withdrawHint = !balance
+    ? "Check your balances to see what you can withdraw."
+    : balance.availableBalance === 0n && balance.pendingBalance > 0n
+      ? "Your claimed money is still pending. Apply it in Step 2 to make it available."
+      : balance.availableBalance === 0n
+        ? "Nothing is available to withdraw yet."
+        : `Available to withdraw: ${formatUsdc(balance.availableBalance)} wrapped USDC.`;
+  const applyHint = !accountReady
+    ? "Your confidential account is created when you claim for the first time."
+    : !balance
+      ? "Select Check balances first, so Paylore knows what is pending."
+      : balance.pendingBalance === 0n
+        ? "Nothing is pending right now."
+        : `Pending: ${formatUsdc(balance.pendingBalance)} wrapped USDC.`;
+  const idle = !busy;
 
   async function refreshConfidentialBalance(accountForRefresh: AccountState = currentAccount) {
     if (!mint || !accountForRefresh) {
@@ -194,35 +257,41 @@ export function ContributorCompensation({
     return result.account as NonNullable<AccountState>;
   }
 
-  async function runSetup(manageBusy = true): Promise<boolean> {
-    if (manageBusy && busy) return false;
+  /**
+   * Creates the confidential account as the first part of a claim. It runs inside the claim, so its
+   * progress and any problem are reported in the Claim section, and it asks the wallet for nothing
+   * beyond the key message and the account transaction the setup itself needs.
+   */
+  async function setUpAccount(): Promise<boolean> {
     if (!mint) {
-      setMessage({
+      setClaimMessage({
         state: "error",
-        text: "Confidential account setup is unavailable until the approved wrapped-USDC mint is initialized and configured."
+        text: "Account setup is unavailable until the approved wrapped-USDC mint is configured. Nothing was submitted."
       });
       return false;
     }
     if (
       !window.confirm(
-        "Your wallet will sign the Token-2022 confidential-key derivation message and authorize account setup. Paylore does not receive or store the resulting keys. Use the same wallet for future confidential balance actions."
+        "Your confidential account does not exist yet, so claiming starts by creating it. Your wallet signs a message that creates your confidential keys, then authorizes the account. Paylore never receives or stores those keys. The workspace Gas Tank pays for the account. Use the same wallet for every later balance action."
       )
     ) {
-      setMessage({ state: "partial", text: "Confidential account setup was canceled. No account transaction was submitted." });
+      setClaimMessage({
+        state: "partial",
+        text: "Account setup was canceled. Nothing was submitted and no payroll was claimed."
+      });
       return false;
     }
-    if (manageBusy) {
-      setBusy(true);
-      setBusyAction("setup");
-    } else {
-      setBusyAction("setup");
-    }
-    setMessage({ state: "partial", text: "Preparing account… Approve the confidential-key derivation and account transaction in your wallet." });
+    setBusyAction("setup");
+    setClaimMessage({
+      state: "partial",
+      text: "Creating your confidential account. Approve the key message and the account transaction in your wallet."
+    });
+    let submittedSignature: string | null = null;
     try {
       const wallet = await findAuthenticatedWallet(walletAddress);
-      setMessage({
+      setClaimMessage({
         state: "partial",
-        text: "Checking the workspace Gas Tank and sponsorship policy… Your wallet remains the account owner."
+        text: "Checking that the workspace Gas Tank can pay for the setup. Your wallet stays the owner of the account."
       });
       const sponsorshipResponse = await fetch(
         `/api/workspaces/${workspaceId}/contributors/me/confidential-account/sponsorship`,
@@ -242,154 +311,244 @@ export function ContributorCompensation({
         feePayerAddress: sponsorshipResult.feePayerAddress,
         relayUrl: `/api/workspaces/${workspaceId}/contributors/me/confidential-account/sponsorship`
       });
+      submittedSignature = setup.signature;
       setSetupSignature(setup.signature);
-      setMessage({
+      setClaimMessage({
         state: "partial",
-        text: "The account transaction is finalized. Paylore is verifying its Token-2022 state before recording setup."
+        text: "Your account transaction is final on Solana. Paylore is verifying it before it records the setup.",
+        signature: setup.signature
       });
-      const verifiedAccount = await verifySetup(setup.signature);
-      try {
-        await refreshConfidentialBalance(verifiedAccount);
-      } catch (error) {
-        setMessage({
-          state: "partial",
-          text: `Confidential account setup is verified and ready, but the balance could not be refreshed. ${describeClientError(error, "Balance refresh", "Refresh the balance before cashing out.")}`
-        });
-        return true;
-      }
-      setMessage({ state: "success", text: "Confidential account ready" });
+      await verifySetup(setup.signature);
+      setClaimMessage({ state: "partial", text: "Your confidential account is ready. Starting the claim." });
       return true;
     } catch (error) {
-      setMessage({
-        state: "error",
-        text: describeClientError(
-          error,
-          "Confidential account setup",
-          "The confidential account could not be set up."
-        )
-      });
+      setClaimMessage(
+        submittedSignature
+          ? {
+              state: "partial",
+              text: `Your account was created on Solana, but Paylore could not verify it yet. ${describeClientError(error, "Verification", "no reason was returned.")} Nothing is lost and no payroll was claimed. Select Verify setup to try again.`,
+              signature: submittedSignature
+            }
+          : {
+              state: "error",
+              text: `${describeClientError(error, "Account setup", "the wallet or the network gave no reason.")} No payroll was claimed.`
+            }
+      );
       return false;
     } finally {
-      if (manageBusy) {
-        setBusy(false);
-        setBusyAction(null);
-      } else {
-        setBusyAction("claim");
-      }
+      setBusyAction("claim");
     }
   }
 
-  async function runClaimAndCashOut() {
+  async function postClaim(target: ClaimTarget): Promise<ClaimHttpResult> {
+    const response = await fetch(
+      `/api/workspaces/${workspaceId}/payroll/runs/${target.runId}/allocations/${target.id}/claim`,
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        signal: AbortSignal.timeout(CLAIM_REQUEST_TIMEOUT_MS)
+      }
+    );
+    return { httpStatus: response.status, body: await response.json().catch(() => null) };
+  }
+
+  async function runClaim() {
     if (busy) return;
+    if (!mint) {
+      setClaimMessage({
+        state: "error",
+        text: "Claiming is unavailable until the approved wrapped-USDC mint is configured. Nothing was submitted."
+      });
+      return;
+    }
     setBusy(true);
     setBusyAction("claim");
-    setMessage({
-      state: "partial",
-      text: "Preparing your confidential account and payroll settlement…"
-    });
+    stopClaimRef.current = false;
+    setClaimStopping(false);
+    setClaimProgress(null);
+    setClaimMessage({ state: "partial", text: "Preparing your claim…" });
     try {
       const setupOutcome = await ensureClaimAndCashOutAccount({
-        accountReady: currentAccount?.status === "ready",
-        setupAccount: () => runSetup(false)
+        accountReady,
+        setupAccount: setUpAccount
       });
       if (setupOutcome === "account_setup_incomplete") return;
-      let accountForBalance: AccountState = currentAccount;
       if (setupOutcome === "account_setup_completed") {
         const accountResponse = await fetch(
           `/api/workspaces/${workspaceId}/contributors/me/confidential-account`,
           { credentials: "same-origin", cache: "no-store" }
         );
-        const accountResult = await accountResponse.json();
-        if (!accountResponse.ok || !accountResult.account || accountResult.account.status !== "ready") {
-          setMessage({ state: "error", text: "The confidential account is not verified as ready. No payroll transfer was attempted." });
+        const accountResult = await accountResponse.json().catch(() => null);
+        if (!accountResponse.ok || accountResult?.account?.status !== "ready") {
+          setClaimMessage({
+            state: "error",
+            text: "Paylore could not confirm that your confidential account is ready, so no payroll was claimed and nothing was paid. Select Claim payroll to try again."
+          });
           return;
         }
-        accountForBalance = accountResult.account as NonNullable<AccountState>;
-        setCurrentAccount(accountForBalance);
+        setCurrentAccount(accountResult.account as NonNullable<AccountState>);
       }
-      const eligible = allocations.filter((allocation) => isClaimableAllocation(allocation.status));
-      if (eligible.length === 0) {
-        setMessage({ state: "partial", text: "There are no unsettled payroll allocations available for this wallet." });
+      if (claimTargets.length === 0) {
+        setClaimMessage(describeClaimRunOutcome({ endings: [], stopped: false }, formatUsdc, { notCommitted }));
         return;
       }
-      let settled = 0;
-      let pending = 0;
-      let failed = 0;
-      let cleanupPending = 0;
-      let stateConflict = false;
-      let failureReason: string | null = null;
-      let pendingReason: string | null = null;
-      setMessage({ state: "partial", text: "Preparing confidential payroll settlement…" });
-      for (const [position, allocation] of eligible.entries()) {
-        if (!allocation.claimAddress || !allocation.transactionSignature) {
-          failed++;
-          failureReason ??= "A payroll allocation has no finalized Claim account on Solana yet, so it cannot be settled. Ask a workspace administrator to finish committing the payroll run.";
-          continue;
+      setClaimMessage(null);
+      const result = await runClaims(claimTargets, {
+        postClaim,
+        sleep: (ms) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }),
+        now: Date.now,
+        shouldStop: () => stopClaimRef.current || !mountedRef.current,
+        onProgress: (progress) => {
+          if (mountedRef.current) setClaimProgress(progress);
         }
-        setMessage({
-          state: "partial",
-          text: `Settling payroll allocation ${position + 1} of ${eligible.length}… Paylore prepares the confidential transfer proofs on the server, which can take a minute. Keep this page open.`
-        });
-        try {
-          const response = await fetch(
-            `/api/workspaces/${workspaceId}/payroll/runs/${allocation.runId}/allocations/${allocation.id}/claim`,
-            { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" } }
-          );
-          const result = await response.json().catch(() => null);
-          if (!response.ok) {
-            failed++;
-            failureReason ??= describeContributorSponsoredError(result?.error, response.status);
-            continue;
-          }
-          if (result.status === "claimed" || result.status === "already_settled") {
-            settled++;
-            if (result.warning === "proof_context_cleanup_pending") cleanupPending++;
-          } else if (result.status === "workspace_busy") { pending++; break; }
-          else if (result.status === "state_conflict") { stateConflict = true; break; }
-          else if (result.status === "pending" || result.status === "retry_ready") {
-            pending++;
-            pendingReason ??= describeContributorClaimPending(result.status, result.stage);
-          }
-          else {
-            failed++;
-            failureReason ??= `Paylore returned an unrecognised settlement status${typeof result.status === "string" ? ` (${result.status})` : ""}. Refresh to see the recorded state before retrying.`;
-          }
-        } catch (error) {
-          pending++;
-          pendingReason ??= describeClientError(
-            error,
-            "Payroll claim",
-            "The request was interrupted; its transaction state needs reconciliation."
-          );
-        }
-      }
-      router.refresh();
-      let balanceRefreshIssue: string | null = null;
-      try {
-        await refreshConfidentialBalance(accountForBalance);
-      } catch (error) {
-        balanceRefreshIssue = describeClientError(
-          error,
-          "Claimed balance refresh",
-          "Refresh the confidential balance before withdrawing."
-        );
-      }
-      const outcome = getClaimAndCashOutOutcome({
-        settled, pending, failed, cleanupPending, stateConflict, failureReason, pendingReason
       });
-      setMessage({
-        ...outcome,
-        text: balanceRefreshIssue
-          ? `${outcome.text} The claim result is unchanged; ${balanceRefreshIssue}`
-          : outcome.text
+      if (!mountedRef.current) return;
+      setClaimProgress(null);
+      setClaimMessage(describeClaimRunOutcome(result, formatUsdc, { notCommitted }));
+      // What was just claimed changes the balances, so the last reading no longer holds.
+      if (result.endings.some((ending) => ending.kind === "settled")) setBalance(null);
+      router.refresh();
+    } catch (error) {
+      setClaimProgress(null);
+      setClaimMessage({
+        state: "error",
+        text: `${describeClientError(error, "Claiming payroll", "no reason was returned.")} Nothing was lost and nothing is paid twice. You can try again, and the claim continues from where it stopped.`
+      });
+      router.refresh();
+    } finally {
+      setClaimProgress(null);
+      setClaimStopping(false);
+      setBusy(false);
+      setBusyAction(null);
+    }
+  }
+
+  async function retrySetupVerification() {
+    if (busy || !setupSignature) return;
+    setBusy(true);
+    setBusyAction("verify_setup");
+    setClaimMessage({
+      state: "partial",
+      text: "Verifying your account transaction…",
+      signature: setupSignature
+    });
+    try {
+      await verifySetup(setupSignature);
+      setClaimMessage({
+        state: "success",
+        text: "Your confidential account is ready. Select Claim payroll to continue."
       });
     } catch (error) {
-      setMessage({
+      setClaimMessage({
+        state: "partial",
+        text: `${describeClientError(
+          error,
+          "Verification",
+          "the setup transaction is not verified yet."
+        )} Nothing is lost. Keep this page and select Verify setup again in a moment.`,
+        signature: setupSignature
+      });
+    } finally {
+      setBusy(false);
+      setBusyAction(null);
+    }
+  }
+
+  async function checkBalances() {
+    if (busy || !mint || !currentAccount) return;
+    setBusy(true);
+    setBusyAction("refresh");
+    setBalanceMessage({
+      state: "partial",
+      text: "Approve the message in your wallet. It unlocks your confidential balances. No transaction is sent and no fee is charged."
+    });
+    try {
+      await refreshConfidentialBalance();
+      setBalanceMessage({ state: "success", text: "Your balances are up to date." });
+    } catch (error) {
+      setBalanceMessage({
         state: "error",
         text: describeClientError(
           error,
-          "Confidential payroll settlement",
-          "The payroll allocation could not be settled."
+          "Checking balances",
+          "the wallet or the network gave no reason. Try again."
+        )
+      });
+    } finally {
+      setBusy(false);
+      setBusyAction(null);
+    }
+  }
+
+  async function applyPendingBalance() {
+    if (busy || !mint || !currentAccount) return;
+    if (!balance || balance.pendingBalance <= 0n) {
+      setApplyMessage({
+        state: "partial",
+        text: !balance
+          ? "Select Check balances first, so Paylore knows what is pending."
+          : "Nothing is pending, so there is nothing to apply."
+      });
+      return;
+    }
+    setBusy(true);
+    setBusyAction("apply");
+    setApplyMessage({ state: "partial", text: "Checking who can pay the network fee…" });
+    try {
+      const wallet = await findAuthenticatedWallet(walletAddress);
+      // The Gas Tank pays first. Only if it cannot is the contributor offered their own wallet,
+      // and choosing it rebuilds the transaction from scratch.
+      const outcome = await runCashOutWithFeePayerChoice({
+        resolvePayer: () => resolveSponsoredCashOutPayer({
+          workspaceId,
+          mintAddress: mint,
+          walletCanPartiallySign: Boolean(wallet.signTransaction)
+        }),
+        confirmOwnWallet: (text) => window.confirm(text),
+        attempt: (payer) => {
+          setApplyMessage({
+            state: "partial",
+            text: payer.kind === "workspace_gas_tank"
+              ? "Approve in your wallet. The workspace Gas Tank pays the network fee."
+              : "Approve in your wallet. Your own wallet pays the network fee."
+          });
+          return applyConfidentialPendingBalance(wallet, mint, currentAccount.tokenAccountAddress, payer);
+        }
+      });
+      if (outcome.status === "cancelled") {
+        setApplyMessage({
+          state: "partial",
+          text: "Canceled. Nothing was changed and your wallet was not charged."
+        });
+        return;
+      }
+      const signature = outcome.result.signatures.at(-1);
+      if (!signature) {
+        throw new Error("The balance update did not return a transaction reference.");
+      }
+      if (outcome.result.balances) {
+        setBalance(outcome.result.balances);
+        setApplyMessage({
+          state: "success",
+          text: `Done. ${formatUsdc(outcome.result.balances.availableBalance)} wrapped USDC is now available to cash out. ${describeCashOutFeePayer(outcome.payer)}`,
+          signature
+        });
+      } else {
+        setBalance(null);
+        setApplyMessage({
+          state: "partial",
+          text: `Your pending balance was applied. The new balances could not be read just now, so select Check balances to see them. ${describeCashOutFeePayer(outcome.payer)}`,
+          signature
+        });
+      }
+    } catch (error) {
+      setApplyMessage({
+        state: "error",
+        text: describeSponsoredFlowError(
+          error,
+          "Applying the pending balance",
+          "the wallet or the network gave no reason. Select Check balances to see whether anything changed, then try again."
         )
       });
     } finally {
@@ -403,6 +562,7 @@ export function ContributorCompensation({
     signature: string,
     amountBaseUnits: string
   ): Promise<boolean> {
+    const setMessage = kind === "confidential_withdrawal" ? setWithdrawMessage : setUnwrapMessage;
     try {
       const response = await fetch(`/api/workspaces/${workspaceId}/ledger/cash-out`, {
         method: "POST",
@@ -425,7 +585,8 @@ export function ContributorCompensation({
       setCashOutLedgerRetry({ kind, signature, amountBaseUnits });
       setMessage({
         state: "partial",
-        text: `The token movement finalized, but its workspace ledger entry is not reconciled. Do not submit a duplicate transaction. ${describeClientError(error, "Cash-out ledger reconciliation", "The ledger response was interrupted.")} Transaction: ${signature}`
+        text: `The money moved on Solana, but your workspace ledger has not recorded it yet. Do not send it again. ${describeClientError(error, "Ledger update", "the response was interrupted.")} Select Retry ledger update below. It records this transaction and sends nothing new.`,
+        signature
       });
       return false;
     }
@@ -434,6 +595,7 @@ export function ContributorCompensation({
   async function retryCashOutLedger() {
     if (!cashOutLedgerRetry || busy) return;
     const pending = cashOutLedgerRetry;
+    const setMessage = pending.kind === "confidential_withdrawal" ? setWithdrawMessage : setUnwrapMessage;
     setBusy(true);
     setBusyAction("ledger");
     try {
@@ -443,7 +605,8 @@ export function ContributorCompensation({
       if (reconciled) {
         setMessage({
           state: "success",
-          text: `The previously submitted cash-out is now recorded in the workspace ledger. No new transaction was sent. Transaction: ${pending.signature}`
+          text: "The earlier transaction is now recorded in your workspace ledger. No new transaction was sent.",
+          signature: pending.signature
         });
       }
     } finally {
@@ -452,128 +615,24 @@ export function ContributorCompensation({
     }
   }
 
-  async function runBalanceAction(
-    action: "refresh" | "apply" | "cashout" | "unwrap"
-  ) {
+  async function withdrawToPublic() {
     if (busy) return;
-    if (cashOutLedgerRetry && (action === "cashout" || action === "unwrap")) {
-      setMessage({
+    if (cashOutLedgerRetry) {
+      setWithdrawMessage({
         state: "partial",
-        text: "Reconcile the original finalized cash-out before submitting another token transaction."
+        text: "Record the earlier cash-out in your ledger first, with Retry ledger update below. Then you can send another."
       });
       return;
     }
     if (!mint || !currentAccount) return;
     setBusy(true);
-    setBusyAction(action);
-    setMessage({
-      state: "partial",
-      text: action === "apply"
-        ? "Applying pending balance…"
-        : action === "cashout"
-          ? "Preparing public wrapped-USDC withdrawal…"
-          : action === "unwrap"
-            ? "Preparing Circle USDC unwrap…"
-            : "Checking confidential account…"
-    });
+    setBusyAction("cashout");
+    setWithdrawMessage({ state: "partial", text: "Preparing the withdrawal…" });
     try {
       const wallet = await findAuthenticatedWallet(walletAddress);
-      if (action === "refresh") {
-        await refreshConfidentialBalance();
-        setMessage({ state: "success", text: "Confidential balance refreshed." });
-        return;
-      }
-      if (action === "apply") {
-        const signatures = await applyConfidentialPendingBalance(
-          wallet,
-          mint,
-          currentAccount.tokenAccountAddress
-        );
-        const signature = signatures.at(-1);
-        if (!signature) {
-          throw new Error("The confidential balance update did not return a transaction signature.");
-        }
-        try {
-          await refreshConfidentialBalance();
-        } catch (error) {
-          setMessage({
-            state: "partial",
-            text: `Pending balance application finalized. The refreshed balance could not be verified. ${describeClientError(error, "Balance refresh", "Refresh the confidential balance before cashing out.")} Transaction: ${signature}`
-          });
-          return;
-        }
-        setMessage({
-          state: "success",
-          text: `Balance updated. Finalized transaction: ${signature}`
-        });
-        return;
-      }
-      if (action === "unwrap") {
-        if (!tokenWrapUnwrapEnabled) {
-          throw new Error(
-            "Circle USDC conversion is disabled by configuration. No unwrap transaction was submitted."
-          );
-        }
-        if (!circleMint) {
-          throw new Error(
-            "Circle USDC is not configured. No unwrap transaction was submitted."
-          );
-        }
-        const amount = parseUsdc(unwrapAmount);
-        if (!balance || amount > balance.publicBalance) {
-          throw new Error(
-            "The requested amount is greater than the public wrapped-USDC balance."
-          );
-        }
-        if (
-          !window.confirm(
-            `Unwrap ${formatUsdc(amount)} wrapped USDC into public Circle USDC in your wallet's token account? The wrapped tokens will be burned and the equivalent escrowed Circle USDC released. This operation and its amount are public on Solana.`
-          )
-        ) {
-          setMessage({ state: "partial", text: "Unwrap canceled. No transaction was submitted." });
-          return;
-        }
-        // The Gas Tank pays first. Each payer gets its own compatibility simulation and a
-        // freshly built transaction, so nothing signed for one is ever reused for the other.
-        const outcome = await runCashOutWithFeePayerChoice({
-          resolvePayer: () => resolveSponsoredCashOutPayer({
-            workspaceId,
-            mintAddress: mint,
-            walletCanPartiallySign: Boolean(wallet.signTransaction)
-          }),
-          confirmOwnWallet: (text) => window.confirm(text),
-          // The own wallet pays the network fee and, if it is missing, the Circle-USDC account's rent.
-          ownWalletMessage: UNWRAP_OWN_WALLET_FALLBACK_MESSAGE,
-          attempt: async (payer) => {
-            const rent = await verifyWrappedUsdcUnwrapCompatibility(wallet, mint, circleMint, tokenWrapProgramId, amount, payer);
-            // Said before anything is signed, so cancelling here submits nothing and charges nothing.
-            if (!window.confirm(`Read-only compatibility checks and simulation succeeded for the exact unwrap plan. ${describeUnwrapPaymentBeforeSigning(payer, rent)} Unwrap ${formatUsdc(amount)} public wrapped USDC to Circle USDC? The amount and transaction are public on Solana.`)) {
-              return null;
-            }
-            return unwrapWrappedUsdcToCircleUsdc(
-              wallet, mint, circleMint, tokenWrapProgramId, amount, payer
-            );
-          }
-        });
-        if (outcome.status === "cancelled") {
-          setMessage({ state: "partial", text: "Unwrap canceled. No transaction was submitted." });
-          return;
-        }
-        const result = outcome.result;
-        const ledgerRecorded = await recordCashOutLedger(
-          "circle_usdc_unwrap", result.signature, amount.toString()
-        );
-        try { await refreshConfidentialBalance(); } catch { /* Finalized public balances may take time to appear on the owner RPC. */ }
-        if (!ledgerRecorded) return;
-        setMessage({
-          state: "success",
-          text: `Token Wrap finalized. Circle USDC was released to ${result.recipientTokenAccount} and recorded in the workspace ledger. ${describeCashOutFeePayer(outcome.payer, result)} The transaction is public on Solana: ${result.signature}`
-        });
-        return;
-      }
       const amount = parseUsdc(withdrawAmount);
       if (!balance) {
-        throw new Error("Refresh the confidential balance before withdrawing.");
+        throw new Error("Check your balances before withdrawing.");
       }
       assertConfidentialWithdrawalAvailable({
         amountBaseUnits: amount,
@@ -585,7 +644,7 @@ export function ContributorCompensation({
           `Withdraw ${formatUsdc(amount)} wrapped USDC to your public wrapped-USDC token account? This does not convert it to Circle USDC. The withdrawal amount and transaction are public on Solana.`
         )
       ) {
-        setMessage({ state: "partial", text: "Withdrawal canceled. No transaction was submitted." });
+        setWithdrawMessage({ state: "partial", text: "Withdrawal canceled. No transaction was submitted." });
         return;
       }
       // The Gas Tank pays first. Only if it cannot is the contributor offered their own
@@ -607,31 +666,122 @@ export function ContributorCompensation({
         )
       });
       if (outcome.status === "cancelled") {
-        setMessage({
+        setWithdrawMessage({
           state: "partial",
           text: "Withdrawal canceled. Your balance was not changed and your wallet was not charged."
         });
         return;
       }
-      const signatures = outcome.result;
-      const transactionSignature = signatures.at(-1);
-      if (!transactionSignature) throw new Error("The confidential withdrawal did not return a transaction signature.");
+      const transactionSignature = outcome.result.at(-1);
+      if (!transactionSignature) throw new Error("The withdrawal did not return a transaction reference.");
       const ledgerRecorded = await recordCashOutLedger(
         "confidential_withdrawal", transactionSignature, amount.toString()
       );
       try { await refreshConfidentialBalance(); } catch { /* Finalized public balances may take time to appear on the owner RPC. */ }
       if (!ledgerRecorded) return;
-      setMessage({
+      setWithdrawMessage({
         state: "success",
-        text: `Confidential withdrawal finalized and recorded in the workspace ledger. This credits public wrapped-USDC, not Circle USDC. ${describeCashOutFeePayer(outcome.payer)} The transaction is public on Solana. Transaction: ${transactionSignature}`
+        text: `Withdrawal finished and recorded in your workspace ledger. The money is now public wrapped USDC in your wallet's token account, not Circle USDC. ${describeCashOutFeePayer(outcome.payer)} The transaction is public on Solana.`,
+        signature: transactionSignature
       });
     } catch (error) {
-      setMessage({
+      setWithdrawMessage({
         state: "error",
         text: describeClientError(
           error,
-          "Confidential account operation",
-          "The operation could not be completed."
+          "Withdrawal",
+          "the wallet or the network gave no reason. Check your balances before trying again."
+        )
+      });
+    } finally {
+      setBusy(false);
+      setBusyAction(null);
+    }
+  }
+
+  async function unwrapToCircleUsdc() {
+    if (busy) return;
+    if (cashOutLedgerRetry) {
+      setUnwrapMessage({
+        state: "partial",
+        text: "Record the earlier cash-out in your ledger first, with Retry ledger update below. Then you can send another."
+      });
+      return;
+    }
+    if (!mint || !currentAccount) return;
+    setBusy(true);
+    setBusyAction("unwrap");
+    setUnwrapMessage({ state: "partial", text: "Preparing the Circle USDC unwrap…" });
+    try {
+      const wallet = await findAuthenticatedWallet(walletAddress);
+      if (!tokenWrapUnwrapEnabled) {
+        throw new Error(
+          "Circle USDC conversion is disabled by configuration. No unwrap transaction was submitted."
+        );
+      }
+      if (!circleMint) {
+        throw new Error(
+          "Circle USDC is not configured. No unwrap transaction was submitted."
+        );
+      }
+      const amount = parseUsdc(unwrapAmount);
+      if (!balance || amount > balance.publicBalance) {
+        throw new Error(
+          "The requested amount is greater than the public wrapped-USDC balance."
+        );
+      }
+      if (
+        !window.confirm(
+          `Unwrap ${formatUsdc(amount)} wrapped USDC into public Circle USDC in your wallet's token account? The wrapped tokens will be burned and the equivalent escrowed Circle USDC released. This operation and its amount are public on Solana.`
+        )
+      ) {
+        setUnwrapMessage({ state: "partial", text: "Unwrap canceled. No transaction was submitted." });
+        return;
+      }
+      // The Gas Tank pays first. Each payer gets its own compatibility simulation and a
+      // freshly built transaction, so nothing signed for one is ever reused for the other.
+      const outcome = await runCashOutWithFeePayerChoice({
+        resolvePayer: () => resolveSponsoredCashOutPayer({
+          workspaceId,
+          mintAddress: mint,
+          walletCanPartiallySign: Boolean(wallet.signTransaction)
+        }),
+        confirmOwnWallet: (text) => window.confirm(text),
+        // The own wallet pays the network fee and, if it is missing, the Circle-USDC account's rent.
+        ownWalletMessage: UNWRAP_OWN_WALLET_FALLBACK_MESSAGE,
+        attempt: async (payer) => {
+          const rent = await verifyWrappedUsdcUnwrapCompatibility(wallet, mint, circleMint, tokenWrapProgramId, amount, payer);
+          // Said before anything is signed, so cancelling here submits nothing and charges nothing.
+          if (!window.confirm(`Read-only compatibility checks and simulation succeeded for the exact unwrap plan. ${describeUnwrapPaymentBeforeSigning(payer, rent)} Unwrap ${formatUsdc(amount)} public wrapped USDC to Circle USDC? The amount and transaction are public on Solana.`)) {
+            return null;
+          }
+          return unwrapWrappedUsdcToCircleUsdc(
+            wallet, mint, circleMint, tokenWrapProgramId, amount, payer
+          );
+        }
+      });
+      if (outcome.status === "cancelled") {
+        setUnwrapMessage({ state: "partial", text: "Unwrap canceled. No transaction was submitted." });
+        return;
+      }
+      const result = outcome.result;
+      const ledgerRecorded = await recordCashOutLedger(
+        "circle_usdc_unwrap", result.signature, amount.toString()
+      );
+      try { await refreshConfidentialBalance(); } catch { /* Finalized public balances may take time to appear on the owner RPC. */ }
+      if (!ledgerRecorded) return;
+      setUnwrapMessage({
+        state: "success",
+        text: `Unwrap finished. Circle USDC was released to ${result.recipientTokenAccount} and recorded in your workspace ledger. ${describeCashOutFeePayer(outcome.payer, result)} The transaction is public on Solana.`,
+        signature: result.signature
+      });
+    } catch (error) {
+      setUnwrapMessage({
+        state: "error",
+        text: describeClientError(
+          error,
+          "Unwrap",
+          "the wallet or the network gave no reason. Check your balances before trying again."
         )
       });
     } finally {
@@ -647,16 +797,16 @@ export function ContributorCompensation({
         "Leaving removes your membership in this workspace. It does not transfer ownership of your confidential account to the organization. Confirm only after reviewing any outstanding compensation or pending transaction."
       )
     ) {
-      setMessage({ state: "partial", text: "Workspace departure canceled. Your membership and confidential account are unchanged." });
+      setDepartureMessage({ state: "partial", text: "Leaving was canceled. Your membership and confidential account are unchanged." });
       return;
     }
     setBusy(true);
     setBusyAction("leave");
-    setMessage({
+    setDepartureMessage({
       state: "partial",
-      text: currentAccount?.status === "ready"
-        ? "Review closure and sign CloseAccount. Any eligible account rent is returned to your wallet."
-        : "Leaving workspace…"
+      text: accountReady
+        ? "Review the account closure and approve it in your wallet. Any rent held by the account is returned to your wallet."
+        : "Leaving the workspace…"
     });
     try {
       const preflightResponse = await fetch(
@@ -735,7 +885,7 @@ export function ContributorCompensation({
         }
       }
       const accountClosed = result.manualAccountClose === true;
-      setMessage({
+      setDepartureMessage({
         state: "success",
         text: accountClosed
           ? "You have left the workspace and closed your confidential account. Your wallet authorized the closure, and any eligible rent was returned to it."
@@ -743,12 +893,12 @@ export function ContributorCompensation({
       });
       router.replace(`/workspace/${workspaceId}/contributors/left`);
     } catch (error) {
-      setMessage({
+      setDepartureMessage({
         state: "error",
         text: describeSponsoredFlowError(
           error,
-          "Workspace departure",
-          "The workspace departure could not be completed."
+          "Leaving the workspace",
+          "no reason was returned. Nothing was changed. Try again."
         )
       });
     } finally {
@@ -756,74 +906,49 @@ export function ContributorCompensation({
       setBusyAction(null);
     }
   }
-
-  async function retrySetupVerification() {
-    if (busy || !setupSignature) return;
-    setBusy(true);
-    setBusyAction("verify_setup");
-    setMessage({ state: "partial", text: "Verifying the existing confidential account setup transaction…" });
-    try {
-      await verifySetup(setupSignature);
-      setMessage({ state: "success", text: "Confidential account ready." });
-    } catch (error) {
-      setMessage({
-        state: "partial",
-        text: describeClientError(
-          error,
-          "Confidential account verification",
-          "The setup transaction is not yet verified. Keep the same reference and retry."
-        )
-      });
-    } finally {
-      setBusy(false);
-      setBusyAction(null);
-    }
-  }
-
-  const summary = summarizeContributorAllocations(allocations);
-  const withdrawIssue = balance
-    ? describeAmountIssue({
-        rawAmount: withdrawAmount,
-        maxBaseUnits: balance.availableBalance,
-        maxLabel: `available confidential balance (${formatUsdc(balance.availableBalance)} wrapped USDC)`
-      })
-    : null;
-  const unwrapIssue = balance
-    ? describeAmountIssue({
-        rawAmount: unwrapAmount,
-        maxBaseUnits: balance.publicBalance,
-        maxLabel: `public wrapped-USDC balance (${formatUsdc(balance.publicBalance)} wrapped USDC)`
-      })
-    : null;
-  const withdrawHint = !balance
-    ? "Refresh your balance to see what you can withdraw."
-    : balance.availableBalance === 0n && balance.pendingBalance > 0n
-      ? "Your claimed funds are still pending. Apply the pending balance first to make them available."
-      : balance.availableBalance === 0n
-        ? "Nothing is available to withdraw yet."
-        : `Available to withdraw: ${formatUsdc(balance.availableBalance)} wrapped USDC.`;
 
   return (
     <div className="contributor-compensation">
+      {!mint ? (
+        <p className="notice" role="status">
+          Confidential account setup is unavailable because the wrapped-USDC mint is not configured. No account setup or claim transaction can be submitted.
+        </p>
+      ) : null}
+
       <section className="surface-card contributor-compensation__overview" aria-labelledby="compensation-heading">
         <header className="workspace-section-heading">
           <div>
-            <p className="eyebrow">Your account</p>
-            <h2 id="compensation-heading">Confidential account overview</h2>
-            <p>Amounts shown here belong to your authenticated wallet. Pending and available balances are reported separately.</p>
+            <p className="eyebrow">Overview</p>
+            <h2 id="compensation-heading">Where your money is</h2>
+            <p>
+              Your pay moves through four places, in this order. Amounts are in wrapped USDC,
+              the token your workspace pays in. They belong to your signed-in wallet.
+            </p>
           </div>
           <span className="subscription-status">
-            {currentAccount?.status === "ready" ? "Account ready" : "Setup required"}
+            {accountReady ? "Account ready" : "Account not set up yet"}
           </span>
         </header>
-        <dl className="billing-period contributor-compensation__metrics">
-          <div><dt>Account status</dt><dd>{currentAccount?.status === "ready" ? "Ready" : "Setup required"}</dd></div>
-          <div><dt>Confidential account</dt><dd>{currentAccount?.tokenAccountAddress ?? "Not set up"}</dd></div>
-          <div><dt>Pending confidential balance</dt><dd>{balance ? `${formatUsdc(balance.pendingBalance)} wrapped USDC` : "Refresh to check"}</dd></div>
-          <div><dt>Available confidential balance</dt><dd>{balance ? `${formatUsdc(balance.availableBalance)} wrapped USDC` : "Refresh to check"}</dd></div>
-          <div><dt>Public wrapped-USDC balance</dt><dd>{balance ? `${formatUsdc(balance.publicBalance)} wrapped USDC` : "Refresh to check"}</dd></div>
-          <div><dt>Payroll period</dt><dd>Current workspace allocations</dd></div>
-        </dl>
+
+        <ol className="contributor-compensation__journey" data-testid="money-journey">
+          {journey.map((step, index) => (
+            <li key={step.id} data-step={step.id}>
+              <span className="contributor-compensation__journey-number" aria-hidden="true">{index + 1}</span>
+              <div>
+                <h3>{step.title}</h3>
+                <p className="contributor-compensation__journey-amount">{step.amount}</p>
+                <small>{step.hint}</small>
+              </div>
+            </li>
+          ))}
+        </ol>
+
+        {nextStep ? (
+          <p className="notice" role="status" data-testid="next-step" data-step={nextStep.id}>
+            {nextStep.text}
+          </p>
+        ) : null}
+
         {offboardingRequested ? (
           <p className="notice" role="status">
             Your workspace administrator asked you to review leaving this
@@ -831,64 +956,372 @@ export function ContributorCompensation({
             before confirming departure.
           </p>
         ) : null}
-        {!currentAccount || currentAccount.status !== "ready" ? (
-          <p className="notice">
-            Company-sponsored setup uses the workspace Gas Tank for approved account-creation rent and network costs. Your wallet derives confidential keys locally and authorizes the exact transaction; Paylore never receives those keys or owns the account. Start from Claim &amp; Cash Out when an allocation is available. Payroll creation alone never creates or funds a confidential account.
-          </p>
+
+        <dl className="billing-period contributor-compensation__metrics" data-testid="account-details">
+          <div>
+            <dt>Confidential account</dt>
+            <dd data-testid="account-status">{accountReady ? "Ready" : "Not set up yet"}</dd>
+          </div>
+          <div>
+            <dt>Account address</dt>
+            <dd>
+              {currentAccount?.tokenAccountAddress
+                ? <ExplorerLink kind="address" value={currentAccount.tokenAccountAddress} />
+                : "None yet"}
+            </dd>
+          </div>
+          <div>
+            <dt>Created by</dt>
+            <dd>
+              {currentAccount?.setupTransactionSignature
+                ? <>Setup transaction <ExplorerLink kind="tx" value={currentAccount.setupTransactionSignature} /></>
+                : accountReady
+                  ? "Setup recorded"
+                  : "Created automatically when you first claim"}
+            </dd>
+          </div>
+        </dl>
+
+        {accountReady ? (
+          <div className="contributor-compensation__action-row">
+            <BusyActionButton
+              busy={busyAction === "refresh"}
+              className="button button--secondary"
+              disabled={busy}
+              onClick={() => void checkBalances()}
+              type="button"
+            >
+              {busyAction === "refresh" ? "Checking balances…" : "Check balances"}
+            </BusyActionButton>
+            <p className="contributor-compensation__hint">
+              Your balances are private. Your wallet signs one message to unlock them. No transaction is sent and no fee is charged.
+            </p>
+          </div>
         ) : (
+          <p className="notice">
+            Your confidential account is created automatically the first time you claim payroll, and the workspace Gas Tank pays for it. Your wallet creates the keys locally and authorizes the account. Paylore never receives the keys and never owns the account. Recording payroll alone does not create it.
+          </p>
+        )}
+        <ClaimAndCashOutStatus
+          message={balanceMessage}
+          testId="balances-status"
+          onDismiss={idle ? () => setBalanceMessage(null) : undefined}
+        />
+      </section>
+
+      <section className="surface-card contributor-compensation__step" aria-labelledby="claim-heading">
+        <header className="workspace-section-heading">
+          <div>
+            <p className="eyebrow">Step 1</p>
+            <h2 id="claim-heading">Claim your payroll</h2>
+            <p>
+              Claiming moves pay that payroll recorded for you into your confidential account, where it
+              waits as a pending balance. It does not send anything to your public wallet balance.
+            </p>
+          </div>
+        </header>
+        {claimTargets.length > 0 ? (
           <>
-            {balance && balance.pendingBalance > 0n ? (
-              <div className="state-callout" data-state="partial" role="status" data-testid="apply-pending-next-step">
-                <span className="state-callout__signal" aria-hidden="true" />
-                <div className="contributor-compensation__next-step">
-                  <p>
-                    <strong>Next step:</strong> {formatUsdc(balance.pendingBalance)} wrapped USDC is pending in your
-                    confidential account. Apply it to make it available to withdraw.
+            <p className="contributor-compensation__fee-note">
+              The workspace Gas Tank pays every network fee for setup and claiming. Your wallet is never charged.
+              {accountReady ? "" : " The first claim also creates your confidential account."}
+            </p>
+            <div className="contributor-compensation__action-row">
+              <BusyActionButton
+                className="button"
+                busy={busyAction === "claim" || busyAction === "setup"}
+                disabled={busy || !mint}
+                onClick={() => void runClaim()}
+                type="button"
+              >
+                {busyAction === "setup"
+                  ? "Setting up your account…"
+                  : busyAction === "claim"
+                    ? "Claiming payroll…"
+                    : describeClaimButton(allocations)}
+              </BusyActionButton>
+            </div>
+          </>
+        ) : (
+          <p className="contributor-compensation__hint" data-testid="nothing-to-claim">
+            {allocations.length === 0
+              ? "No payroll has been recorded for your wallet yet. When it is, it appears here and you can claim it."
+              : notCommitted > 0
+                ? "Nothing can be claimed right now."
+                : "Nothing is waiting to be claimed."}
+          </p>
+        )}
+        {notCommitted > 0 ? (
+          <p className="notice" role="status" data-testid="not-committed-notice">
+            {notCommitted} payroll allocation{notCommitted === 1 ? " cannot" : "s cannot"} be claimed yet because payroll has not finished committing {notCommitted === 1 ? "it" : "them"} on Solana. Ask a workspace administrator to finish the payroll run.
+          </p>
+        ) : null}
+        {claimProgress ? (
+          <div className="contributor-compensation__progress" role="status" aria-live="polite" data-testid="claim-progress">
+            <p>
+              <strong>
+                Claiming payroll {claimProgress.allocationIndex + 1} of {claimProgress.allocationCount}
+              </strong>
+            </p>
+            <p>{claimProgress.note ?? "Starting the claim."}</p>
+            <p className="contributor-compensation__hint">
+              Keep this page open. Several steps on Solana have to finish one after another, and Paylore continues each one
+              for you. Nothing is lost and nothing is paid twice.
+            </p>
+            <BusyActionButton
+              busy={false}
+              className="button button--secondary"
+              disabled={claimStopping}
+              onClick={() => {
+                stopClaimRef.current = true;
+                setClaimStopping(true);
+              }}
+              type="button"
+            >
+              {claimStopping ? "Stopping…" : "Stop waiting"}
+            </BusyActionButton>
+          </div>
+        ) : null}
+        {setupSignature ? (
+          <div className="state-callout" data-state="partial" role="status" data-testid="setup-verification-pending">
+            <span className="state-callout__signal" aria-hidden="true" />
+            <div className="state-callout__body">
+              <p>
+                Your account was created on Solana, but Paylore has not finished verifying it. Nothing is lost.
+                Transaction: <ExplorerLink kind="tx" value={setupSignature} />
+              </p>
+              <div>
+                <BusyActionButton
+                  busy={busyAction === "verify_setup"}
+                  className="button button--secondary"
+                  disabled={busy}
+                  onClick={() => void retrySetupVerification()}
+                  type="button"
+                >
+                  {busyAction === "verify_setup" ? "Verifying setup…" : "Verify setup"}
+                </BusyActionButton>
+              </div>
+            </div>
+          </div>
+        ) : null}
+        <ClaimAndCashOutStatus
+          message={claimMessage}
+          onDismiss={idle ? () => setClaimMessage(null) : undefined}
+        />
+      </section>
+
+      <section className="surface-card contributor-compensation__step" aria-labelledby="apply-heading">
+        <header className="workspace-section-heading">
+          <div>
+            <p className="eyebrow">Step 2</p>
+            <h2 id="apply-heading">Make your balance available</h2>
+            <p>
+              A claim lands in your account as a pending balance. Applying it makes it available to
+              withdraw. Nothing becomes public in this step.
+            </p>
+          </div>
+        </header>
+        <p className="contributor-compensation__fee-note">
+          The workspace Gas Tank pays the network fee. If it cannot, you are asked before your own wallet is used.
+        </p>
+        <div className="contributor-compensation__action-row">
+          <BusyActionButton
+            busy={busyAction === "apply"}
+            className="button"
+            disabled={busy || !accountReady || !balance || balance.pendingBalance <= 0n}
+            onClick={() => void applyPendingBalance()}
+            type="button"
+          >
+            {busyAction === "apply" ? "Applying pending balance…" : "Apply pending balance"}
+          </BusyActionButton>
+          <p className="contributor-compensation__hint" data-testid="apply-hint">{applyHint}</p>
+        </div>
+        <ClaimAndCashOutStatus
+          message={applyMessage}
+          testId="apply-status"
+          onDismiss={idle ? () => setApplyMessage(null) : undefined}
+        />
+      </section>
+
+      <section className="surface-card contributor-compensation__step" aria-labelledby="cash-out-heading">
+        <header className="workspace-section-heading">
+          <div>
+            <p className="eyebrow">Step 3</p>
+            <h2 id="cash-out-heading">Cash out</h2>
+            <p>
+              Move your available balance out of the confidential account. Both actions are public on Solana, so
+              check the amount before you approve in your wallet. The workspace Gas Tank pays the network fee when it can.
+            </p>
+          </div>
+        </header>
+        {accountReady ? (
+          <>
+            <div className="workspace-quick-links__grid contributor-compensation__movement-grid">
+              <section className="workspace-setup__content" aria-labelledby="withdraw-heading">
+                <h3 id="withdraw-heading">Withdraw to public wrapped USDC</h3>
+                <p>This moves the amount from your available balance to your wallet&apos;s public wrapped-USDC token account. It does not convert it to Circle USDC.</p>
+                <label className="field">
+                  <span>Amount to withdraw (wrapped USDC)</span>
+                  <span className="contributor-compensation__amount">
+                    <input
+                      autoComplete="off"
+                      inputMode="decimal"
+                      placeholder="0.00"
+                      aria-describedby="withdraw-hint"
+                      aria-invalid={withdrawIssue ? true : undefined}
+                      onChange={(event) => setWithdrawAmount(event.target.value)}
+                      value={withdrawAmount}
+                    />
+                    <BusyActionButton
+                      busy={false}
+                      className="button button--secondary"
+                      type="button"
+                      disabled={busy || !balance || balance.availableBalance <= 0n}
+                      onClick={() => balance && setWithdrawAmount(formatUsdc(balance.availableBalance))}
+                    >
+                      Max
+                    </BusyActionButton>
+                  </span>
+                </label>
+                <p
+                  className="contributor-compensation__hint"
+                  id="withdraw-hint"
+                  data-state={withdrawIssue ? "error" : undefined}
+                  role={withdrawIssue ? "alert" : undefined}
+                >
+                  {withdrawIssue ?? withdrawHint}
+                </p>
+                <BusyActionButton
+                  className="button"
+                  busy={busyAction === "cashout"}
+                  disabled={
+                    busy ||
+                    cashOutLedgerRetry !== null ||
+                    !balance ||
+                    balance.availableBalance <= 0n ||
+                    withdrawAmount.trim() === "" ||
+                    withdrawIssue !== null
+                  }
+                  onClick={() => void withdrawToPublic()}
+                  type="button"
+                >
+                  {busyAction === "cashout" ? "Withdrawing wrapped USDC…" : "Withdraw wrapped USDC"}
+                </BusyActionButton>
+                <ClaimAndCashOutStatus
+                  message={withdrawMessage}
+                  testId="withdraw-status"
+                  onDismiss={idle ? () => setWithdrawMessage(null) : undefined}
+                />
+              </section>
+              <section className="workspace-setup__content" aria-labelledby="unwrap-heading">
+                <h3 id="unwrap-heading">Unwrap to public Circle USDC</h3>
+                <p>Token Wrap burns public wrapped USDC from your wallet and releases the equivalent escrowed Circle USDC to your public USDC token account. This conversion and its amount are visible on Solana.</p>
+                {!tokenWrapUnwrapEnabled ? (
+                  <p role="status">
+                    Circle USDC conversion is disabled by configuration. No unwrap transaction can be submitted.
                   </p>
-                  <BusyActionButton
-                    busy={busyAction === "apply"}
-                    className="button"
-                    disabled={busy}
-                    onClick={() => void runBalanceAction("apply")}
-                    type="button"
-                  >
-                    {busyAction === "apply" ? "Applying pending balance…" : "Apply pending balance"}
-                  </BusyActionButton>
+                ) : null}
+                <label className="field">
+                  <span>Amount to unwrap (wrapped USDC)</span>
+                  <span className="contributor-compensation__amount">
+                    <input
+                      autoComplete="off"
+                      inputMode="decimal"
+                      placeholder="0.00"
+                      aria-describedby="unwrap-hint"
+                      aria-invalid={unwrapIssue ? true : undefined}
+                      onChange={(event) => setUnwrapAmount(event.target.value)}
+                      value={unwrapAmount}
+                    />
+                    <BusyActionButton
+                      busy={false}
+                      className="button button--secondary"
+                      type="button"
+                      disabled={busy || !balance || balance.publicBalance <= 0n}
+                      onClick={() => balance && setUnwrapAmount(formatUsdc(balance.publicBalance))}
+                    >
+                      Max
+                    </BusyActionButton>
+                  </span>
+                </label>
+                <p
+                  className="contributor-compensation__hint"
+                  id="unwrap-hint"
+                  data-state={unwrapIssue ? "error" : undefined}
+                  role={unwrapIssue ? "alert" : undefined}
+                >
+                  {unwrapIssue ?? (!balance
+                    ? "Check your balances to see your public wrapped-USDC balance."
+                    : balance.publicBalance > 0n
+                      ? `Public wrapped USDC available to unwrap: ${formatUsdc(balance.publicBalance)}.`
+                      : "You have no public wrapped USDC to unwrap yet. Withdraw from your available balance first.")}
+                </p>
+                <BusyActionButton
+                  className="button button--secondary"
+                  busy={busyAction === "unwrap"}
+                  disabled={
+                    busy ||
+                    cashOutLedgerRetry !== null ||
+                    !tokenWrapUnwrapEnabled ||
+                    !balance ||
+                    balance.publicBalance <= 0n ||
+                    !circleMint ||
+                    unwrapAmount.trim() === "" ||
+                    unwrapIssue !== null
+                  }
+                  onClick={() => void unwrapToCircleUsdc()}
+                  type="button"
+                >
+                  {busyAction === "unwrap"
+                    ? "Unwrapping Circle USDC…"
+                    : tokenWrapUnwrapEnabled
+                      ? "Unwrap to Circle USDC"
+                      : "Circle USDC conversion unavailable"}
+                </BusyActionButton>
+                <ClaimAndCashOutStatus
+                  message={unwrapMessage}
+                  testId="unwrap-status"
+                  onDismiss={idle ? () => setUnwrapMessage(null) : undefined}
+                />
+              </section>
+            </div>
+            {cashOutLedgerRetry ? (
+              <div className="state-callout" data-state="partial" role="status" data-testid="cash-out-ledger-retry">
+                <span className="state-callout__signal" aria-hidden="true" />
+                <div className="state-callout__body">
+                  <p>
+                    An earlier {cashOutLedgerRetry.kind === "confidential_withdrawal" ? "withdrawal" : "unwrap"} finished
+                    on Solana but is not in your workspace ledger yet. Retrying here records it. It does not send another
+                    transaction. Transaction: <ExplorerLink kind="tx" value={cashOutLedgerRetry.signature} />
+                  </p>
+                  <div>
+                    <BusyActionButton
+                      className="button button--secondary"
+                      busy={busyAction === "ledger"}
+                      disabled={busy}
+                      onClick={() => void retryCashOutLedger()}
+                      type="button"
+                    >
+                      {busyAction === "ledger" ? "Updating ledger…" : "Retry ledger update"}
+                    </BusyActionButton>
+                  </div>
                 </div>
               </div>
             ) : null}
-            <div className="hero__actions">
-              <BusyActionButton
-                busy={busyAction === "refresh"}
-                className="button button--secondary"
-                disabled={busy}
-                onClick={() => void runBalanceAction("refresh")}
-                type="button"
-              >
-                {busyAction === "refresh" ? "Refreshing balance…" : "Refresh balance"}
-              </BusyActionButton>
-              {balance && balance.pendingBalance > 0n ? null : (
-                <BusyActionButton
-                  busy={busyAction === "apply"}
-                  className="button button--secondary"
-                  disabled={busy}
-                  onClick={() => void runBalanceAction("apply")}
-                  type="button"
-                >
-                  {busyAction === "apply" ? "Applying pending balance…" : "Apply pending balance"}
-                </BusyActionButton>
-              )}
-            </div>
           </>
+        ) : (
+          <p className="contributor-compensation__hint">
+            Cashing out opens after your confidential account exists. It is created when you claim for the first time.
+          </p>
         )}
       </section>
 
       <section className="surface-card" aria-labelledby="payroll-allocations-heading">
         <header className="workspace-section-heading">
           <div>
-            <p className="eyebrow">Payroll</p>
-            <h2 id="payroll-allocations-heading">Recorded payroll allocations</h2>
-            <p>Review allocations assigned to your wallet and the finalized state of each claim.</p>
+            <p className="eyebrow">History</p>
+            <h2 id="payroll-allocations-heading">Payroll history</h2>
+            <p>Every payroll allocation recorded for your wallet, and where each one stands.</p>
           </div>
         </header>
         {allocations.length > 0 ? (
@@ -898,7 +1331,7 @@ export function ContributorCompensation({
               <dd>{formatUsdc(summary.claimableBaseUnits)} wrapped USDC<small>{summary.claimableCount} allocation(s)</small></dd>
             </div>
             <div>
-              <dt>Settled</dt>
+              <dt>Claimed</dt>
               <dd>{formatUsdc(summary.settledBaseUnits)} wrapped USDC<small>{summary.settledCount} allocation(s)</small></dd>
             </div>
             <div>
@@ -906,30 +1339,6 @@ export function ContributorCompensation({
               <dd>{formatUsdc(summary.recoveredBaseUnits)} wrapped USDC<small>{summary.recoveredCount} allocation(s)</small></dd>
             </div>
           </dl>
-        ) : null}
-        {summary.claimableCount > 0 ? (
-          <div className="workspace-setup__content contributor-compensation__claim">
-            <h3>Claim eligible payroll</h3>
-            <p>This starts company-sponsored account setup when needed, then settles eligible allocations. Completion is shown only after finalized transfer and reserve reconciliation.</p>
-            <ol className="contributor-compensation__steps">
-              <li><strong>Claim</strong> moves each allocation into your confidential account as a pending balance.</li>
-              <li><strong>Apply pending balance</strong> makes it available.</li>
-              <li><strong>Withdraw</strong> sends it to your public wrapped-USDC token account.</li>
-            </ol>
-            <BusyActionButton
-              className="button"
-              busy={busyAction === "claim" || busyAction === "setup"}
-              disabled={busy || !mint}
-              onClick={() => void runClaimAndCashOut()}
-              type="button"
-            >
-              {busyAction === "setup"
-                ? "Setting up confidential account…"
-                : busyAction === "claim"
-                  ? "Settling confidential payroll…"
-                  : "Claim & Cash Out"}
-            </BusyActionButton>
-          </div>
         ) : null}
         {allocations.length === 0 ? (
           <div className="workspace-empty-state">
@@ -939,21 +1348,23 @@ export function ContributorCompensation({
         ) : (
           <>
             <p className="notice">
-              An unclaimed Claim PDA is an entitlement, not a payment. A claim is complete only after atomic confidential transfer, finalized Claim-PDA state, and reserve-balance reconciliation.
+              An allocation that is not claimed yet is a promise of pay, not a payment. It is paid only when its claim is finished and confirmed on Solana.
             </p>
             <div className="table-scroll">
               <table>
                 <thead>
                   <tr>
                     <th scope="col">Payroll run</th>
-                    <th scope="col">Wrapped-USDC allocation</th>
-                    <th scope="col">Claim state</th>
-                    <th scope="col">Claim PDA</th>
+                    <th scope="col">Amount</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Claim account</th>
                   </tr>
                 </thead>
                 <tbody>
                   {allocations.map((allocation) => {
-                    const state = describeContributorAllocation(allocation);
+                    const state = describeContributorAllocation(allocation, {
+                      claiming: claimingId === allocation.id
+                    });
                     const settledAt = allocation.status === "claimed" ? allocation.claimedAt
                       : allocation.status === "recovered" ? allocation.recoveredAt : null;
                     return (
@@ -997,212 +1408,39 @@ export function ContributorCompensation({
         )}
       </section>
 
-      {setupSignature ? (
-        <section className="state-callout" data-state="partial" role="status">
-          <span className="state-callout__signal" aria-hidden="true" />
-          <div>
-            <p>Setup verification is pending. Transaction: <code>{setupSignature}</code></p>
-            <BusyActionButton
-              busy={busyAction === "verify_setup"}
-              className="button button--secondary"
-              disabled={busy}
-              onClick={() => void retrySetupVerification()}
-              type="button"
-            >
-              {busyAction === "verify_setup" ? "Verifying setup…" : "Verify setup"}
-            </BusyActionButton>
-          </div>
-        </section>
-      ) : null}
-
-      {currentAccount?.status === "ready" ? (
-        <section className="surface-card" aria-labelledby="account-movement-heading">
-          <header className="workspace-section-heading">
-            <div>
-              <p className="eyebrow">Cash out</p>
-              <h2 id="account-movement-heading">Move your confidential balance</h2>
-              <p>Public withdrawals are visible on Solana. Choose the destination asset and review the amount before approving the wallet transaction.</p>
-            </div>
-          </header>
-          <div className="workspace-quick-links__grid contributor-compensation__movement-grid">
-            <section className="workspace-setup__content">
-              <h3>Withdraw to public wrapped USDC</h3>
-              <p>This moves the amount from your confidential available balance to your public wrapped-USDC token account. It does not convert to Circle USDC.</p>
-              <label className="field">
-                <span>Amount to withdraw (wrapped USDC)</span>
-                <span className="contributor-compensation__amount">
-                  <input
-                    autoComplete="off"
-                    inputMode="decimal"
-                    placeholder="0.00"
-                    aria-describedby="withdraw-hint"
-                    aria-invalid={withdrawIssue ? true : undefined}
-                    onChange={(event) => setWithdrawAmount(event.target.value)}
-                    value={withdrawAmount}
-                  />
-                  <BusyActionButton
-                    busy={false}
-                    className="button button--secondary"
-                    type="button"
-                    disabled={busy || !balance || balance.availableBalance <= 0n}
-                    onClick={() => balance && setWithdrawAmount(formatUsdc(balance.availableBalance))}
-                  >
-                    Max
-                  </BusyActionButton>
-                </span>
-              </label>
-              <p
-                className="contributor-compensation__hint"
-                id="withdraw-hint"
-                data-state={withdrawIssue ? "error" : undefined}
-                role={withdrawIssue ? "alert" : undefined}
-              >
-                {withdrawIssue ?? withdrawHint}
-              </p>
-              <BusyActionButton
-                className="button"
-                busy={busyAction === "cashout"}
-                disabled={
-                  busy ||
-                  cashOutLedgerRetry !== null ||
-                  !balance ||
-                  balance.availableBalance <= 0n ||
-                  withdrawAmount.trim() === "" ||
-                  withdrawIssue !== null
-                }
-                onClick={() => void runBalanceAction("cashout")}
-                type="button"
-              >
-                {busyAction === "cashout" ? "Withdrawing wrapped USDC…" : "Withdraw wrapped USDC"}
-              </BusyActionButton>
-            </section>
-            <section className="workspace-setup__content">
-              <h3>Unwrap to public Circle USDC</h3>
-              <p>Token Wrap burns public wrapped USDC from your wallet and releases the equivalent escrowed Circle USDC to your public legacy USDC token account. This conversion and its amount are visible on Solana.</p>
-              {!tokenWrapUnwrapEnabled ? (
-                <p role="status">
-                  Circle USDC conversion is disabled by configuration. No unwrap transaction can be submitted.
-                </p>
-              ) : null}
-              <label className="field">
-                <span>Amount to unwrap (wrapped USDC)</span>
-                <span className="contributor-compensation__amount">
-                  <input
-                    autoComplete="off"
-                    inputMode="decimal"
-                    placeholder="0.00"
-                    aria-describedby="unwrap-hint"
-                    aria-invalid={unwrapIssue ? true : undefined}
-                    onChange={(event) => setUnwrapAmount(event.target.value)}
-                    value={unwrapAmount}
-                  />
-                  <BusyActionButton
-                    busy={false}
-                    className="button button--secondary"
-                    type="button"
-                    disabled={busy || !balance || balance.publicBalance <= 0n}
-                    onClick={() => balance && setUnwrapAmount(formatUsdc(balance.publicBalance))}
-                  >
-                    Max
-                  </BusyActionButton>
-                </span>
-              </label>
-              <p
-                className="contributor-compensation__hint"
-                id="unwrap-hint"
-                data-state={unwrapIssue ? "error" : undefined}
-                role={unwrapIssue ? "alert" : undefined}
-              >
-                {unwrapIssue ?? (!balance
-                  ? "Refresh your balance to see your public wrapped-USDC balance."
-                  : balance.publicBalance > 0n
-                    ? `Public wrapped USDC available to unwrap: ${formatUsdc(balance.publicBalance)}.`
-                    : "You have no public wrapped USDC to unwrap yet. Withdraw from your confidential balance first.")}
-              </p>
-              <BusyActionButton
-                className="button button--secondary"
-                busy={busyAction === "unwrap"}
-                disabled={
-                  busy ||
-                  cashOutLedgerRetry !== null ||
-                  !tokenWrapUnwrapEnabled ||
-                  !balance ||
-                  balance.publicBalance <= 0n ||
-                  !circleMint ||
-                  unwrapAmount.trim() === "" ||
-                  unwrapIssue !== null
-                }
-                onClick={() => void runBalanceAction("unwrap")}
-                type="button"
-              >
-                {busyAction === "unwrap"
-                  ? "Unwrapping Circle USDC…"
-                  : tokenWrapUnwrapEnabled
-                    ? "Unwrap to Circle USDC"
-                    : "Circle USDC conversion unavailable"}
-              </BusyActionButton>
-            </section>
-          </div>
-        </section>
-      ) : null}
-
-      {!mint ? (
-        <p className="notice" role="status">
-          Confidential account setup is unavailable because the wrapped-USDC mint is not configured. No account setup or claim transaction can be submitted.
-        </p>
-      ) : null}
-
       <section className="surface-card contributor-compensation__departure" aria-labelledby="workspace-departure-heading">
-        <h2 id="workspace-departure-heading">Workspace departure</h2>
-        <p>Leaving removes your membership. It does not transfer ownership of your confidential account to the organization.</p>
-        {hasOpenAllocations ? (
-          <p className="notice" role="status">
-            Workspace departure is unavailable while a qualifying compensation
-            obligation remains unresolved.
-          </p>
-        ) : null}
-        {currentAccount?.status === "ready" ? (
-          <p className="notice">
-            {balance?.publicBalance === 0n &&
-            balance.pendingBalance === 0n &&
-            balance.availableBalance === 0n
-              ? "This confidential account has zero public, pending and available balances. Review the closure details before signing CloseAccount. Any eligible account rent is returned to the contributor-controlled destination."
-              : "This account cannot be closed yet. Resolve every displayed public, pending and available balance before trying again."}
-          </p>
-        ) : null}
-        <BusyActionButton
-          className="button button--secondary"
-          busy={busyAction === "leave"}
-          disabled={busy || hasOpenAllocations || (currentAccount?.status === "ready" && (!balance || balance.publicBalance !== 0n || balance.availableBalance !== 0n || balance.pendingBalance !== 0n))}
-          onClick={() => void leaveWorkspace()}
-          type="button"
+        <header className="workspace-section-heading">
+          <div>
+            <p className="eyebrow">Leaving</p>
+            <h2 id="workspace-departure-heading">Leave this workspace</h2>
+            <p>Leaving removes your membership. It does not transfer ownership of your confidential account to the organization.</p>
+          </div>
+        </header>
+        <p
+          className="notice"
+          role="status"
+          data-testid="departure-summary"
+          data-state={departure.tone}
         >
-          {busyAction === "leave" ? "Leaving workspace…" : "Acknowledge & Leave Workspace"}
-        </BusyActionButton>
-      </section>
-
-      {/* Pinned to the bottom of the viewport so an outcome is visible next to
-          whichever action produced it, not only after scrolling to the page end. */}
-      {message || cashOutLedgerRetry ? (
-        <div className="contributor-compensation__status">
-          <ClaimAndCashOutStatus message={message} />
-          {cashOutLedgerRetry ? (
-            <div className="state-callout" data-state="partial" role="status">
-              <span className="state-callout__signal" aria-hidden="true" />
-              <p>The original transaction is saved for reconciliation. Retrying here does not submit another token transaction.</p>
-              <BusyActionButton
-                className="button button--secondary"
-                busy={busyAction === "ledger"}
-                disabled={busy}
-                onClick={() => void retryCashOutLedger()}
-                type="button"
-              >
-                {busyAction === "ledger" ? "Reconciling ledger…" : "Retry ledger reconciliation"}
-              </BusyActionButton>
-            </div>
-          ) : null}
+          {departure.text}
+        </p>
+        <div className="contributor-compensation__action-row">
+          <BusyActionButton
+            className="button button--secondary"
+            busy={busyAction === "leave"}
+            disabled={busy || !departure.canLeave}
+            onClick={() => void leaveWorkspace()}
+            type="button"
+          >
+            {busyAction === "leave" ? "Leaving workspace…" : "Acknowledge & Leave Workspace"}
+          </BusyActionButton>
         </div>
-      ) : null}
+        <ClaimAndCashOutStatus
+          message={departureMessage}
+          testId="departure-status"
+          onDismiss={idle ? () => setDepartureMessage(null) : undefined}
+        />
+      </section>
     </div>
   );
 }

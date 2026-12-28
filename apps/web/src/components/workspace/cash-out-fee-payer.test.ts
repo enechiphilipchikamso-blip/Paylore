@@ -7,6 +7,7 @@ import {
   describeUnwrapPaymentBeforeSigning,
   OWN_WALLET_UNWRAP_FEE_BUFFER_LAMPORTS,
   ownWalletCanAffordAccountCreation,
+  ownWalletCanPayNetworkFee,
   planUnwrapAccountFunding,
   resolveSponsoredCashOutPayer,
   runCashOutWithFeePayerChoice,
@@ -403,5 +404,46 @@ describe("ownWalletCanAffordAccountCreation", () => {
   it("refuses a wallet that holds the fee but not the rent", () => {
     expect(ownWalletCanAffordAccountCreation({ walletLamports: 100_000n, accountRentLamports: RENT })).toBe(false);
     expect(ownWalletCanAffordAccountCreation({ walletLamports: 0n, accountRentLamports: RENT })).toBe(false);
+  });
+});
+
+describe("ownWalletCanPayNetworkFee", () => {
+  it("needs enough SOL for the network fee before the contributor's wallet is asked to sign", () => {
+    expect(ownWalletCanPayNetworkFee({ walletLamports: OWN_WALLET_UNWRAP_FEE_BUFFER_LAMPORTS })).toBe(true);
+    expect(ownWalletCanPayNetworkFee({ walletLamports: OWN_WALLET_UNWRAP_FEE_BUFFER_LAMPORTS - 1n })).toBe(false);
+    // A contributor who has only ever been sponsored may hold no SOL at all.
+    expect(ownWalletCanPayNetworkFee({ walletLamports: 0n })).toBe(false);
+  });
+});
+
+describe("applying the pending balance follows the same payer rule as the rest of cash-out", () => {
+  it("tries the Gas Tank first and does not ask for the own wallet when sponsorship works", async () => {
+    const confirmOwnWallet = vi.fn(() => true);
+    const attempt = vi.fn(async (payer: CashOutPayer) => ({ payer: payer.kind }));
+    const outcome = await runCashOutWithFeePayerChoice({
+      resolvePayer: async () => SPONSORED,
+      confirmOwnWallet,
+      attempt
+    });
+    expect(outcome).toEqual({ status: "completed", payer: SPONSORED, result: { payer: "workspace_gas_tank" } });
+    expect(confirmOwnWallet).not.toHaveBeenCalled();
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers the contributor's wallet only when there is no sponsorship, and submits nothing if they decline", async () => {
+    const attempt = vi.fn(async () => "signed");
+    const declined = await runCashOutWithFeePayerChoice({
+      resolvePayer: async () => null,
+      confirmOwnWallet: () => false,
+      attempt
+    });
+    expect(declined).toEqual({ status: "cancelled" });
+    expect(attempt).not.toHaveBeenCalled();
+    const accepted = await runCashOutWithFeePayerChoice({
+      resolvePayer: async () => null,
+      confirmOwnWallet: () => true,
+      attempt
+    });
+    expect(accepted).toEqual({ status: "completed", payer: CONTRIBUTOR_WALLET_PAYER, result: "signed" });
   });
 });

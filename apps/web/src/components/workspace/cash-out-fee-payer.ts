@@ -70,6 +70,15 @@ export function ownWalletCanAffordAccountCreation(input: {
   return input.walletLamports >= input.accountRentLamports + OWN_WALLET_UNWRAP_FEE_BUFFER_LAMPORTS;
 }
 
+/**
+ * Whether the contributor's own wallet holds enough SOL for the network fee of a step it pays
+ * for. Checked before anything is signed, so the contributor is told plainly instead of seeing
+ * their wallet report a failed simulation for a transaction it cannot pay for.
+ */
+export function ownWalletCanPayNetworkFee(input: { walletLamports: bigint }): boolean {
+  return input.walletLamports >= OWN_WALLET_UNWRAP_FEE_BUFFER_LAMPORTS;
+}
+
 export function cashOutSponsorshipUrl(workspaceId: string): string {
   return `/api/workspaces/${workspaceId}/contributors/me/cash-out/sponsorship`;
 }

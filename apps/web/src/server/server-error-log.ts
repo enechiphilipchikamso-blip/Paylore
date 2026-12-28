@@ -87,3 +87,15 @@ export function logServerFailure(
     JSON.stringify({ event, ...context, ...describeFailureForLog(error) })
   );
 }
+
+/**
+ * Writes one JSON line for a step that is not a failure, so a request that the
+ * host cuts off can be recognised: its "started" line is in the log and its
+ * "finished" line never arrives. Context carries identifiers and statuses only.
+ */
+export function logServerProgress(
+  event: string,
+  context: Record<string, string | number | boolean | null> = {}
+): void {
+  console.info(JSON.stringify({ event, ...context }));
+}
