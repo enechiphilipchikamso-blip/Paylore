@@ -2,7 +2,7 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 import {
-  AccountRole, addSignersToTransactionMessage, address, appendTransactionMessageInstruction, blockhash, createKeyPairSignerFromBytes, createSolanaRpc,
+  AccountRole, addSignersToTransactionMessage, address, appendTransactionMessageInstruction, blockhash, createKeyPairSignerFromBytes, type createSolanaRpc,
   createTransactionMessage,
   createTransactionPlanner, fetchEncodedAccount, getAddressEncoder,
   getBase64EncodedWireTransaction, getProgramDerivedAddress,
@@ -42,14 +42,20 @@ import {
   type ReserveFundingState
 } from "./workspace-reserve-policy";
 import { classifyTransactionFinality } from "./payroll-confidential-settlement-policy";
+import { createServerSolanaRpc } from "./bounded-rpc";
 import { readSolanaRpc } from "./rpc";
+import {
+  remainingFinalityMs, SETUP_REQUEST_FINALITY_BUDGET_MS, withRequestFinalityBudget
+} from "./request-finality-budget";
 import { executeTransactionPlanSequentially } from "./sequential-plan-execution";
 import { configuredRpcEndpoint } from "./rpc-configured";
 
-// Synchronous Netlify functions stop at 60 seconds. Waiting longer would let
-// the platform cut the response off; a slower finality is returned as the
-// existing resumable "pending" state and continued from its persisted signature.
-const FINALITY_TIMEOUT_MS = 40_000;
+// Synchronous Netlify functions stop at 60 seconds. Every finality wait on one
+// request shares one budget (see request-finality-budget): a request that sets up
+// the Reserve or funds it waits for several transactions, and separate clocks per
+// wait would add up past the limit and get the response cut off. A slower finality
+// is returned as the existing resumable "pending" state and continued from its
+// persisted signature.
 const SYSTEM_PROGRAM = address("11111111111111111111111111111111");
 const encoder = new TextEncoder();
 
@@ -114,12 +120,17 @@ function extensions(value: Token | Mint): readonly { __kind: string; [key: strin
 function rpcEndpoint(): string {
   return configuredRpcEndpoint();
 }
+/**
+ * Waits for a signature to finalize within what is left of the request's finality
+ * budget. The signature is always checked at least once, so one that already
+ * finalized is never reported pending just because the budget is spent.
+ */
 async function waitForFinality(
   rpc: ReturnType<typeof createSolanaRpc>,
   signature: Signature
 ): Promise<"finalized" | "failed" | "pending"> {
-  const deadline = Date.now() + FINALITY_TIMEOUT_MS;
-  while (Date.now() < deadline) {
+  const deadline = Date.now() + remainingFinalityMs();
+  for (;;) {
     try {
       const status = (await rpc.getSignatureStatuses([signature], { searchTransactionHistory: true }).send()).value[0];
       const finality = classifyTransactionFinality(status);
@@ -127,9 +138,10 @@ async function waitForFinality(
     } catch {
       // A provider error does not establish that a submitted transaction failed.
     }
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return "pending";
+    await new Promise((resolve) => setTimeout(resolve, Math.min(1_000, remaining)));
   }
-  return "pending";
 }
 
 function encodeReserveBase58(bytes: Uint8Array): string {
@@ -190,7 +202,7 @@ async function executePlan(
     // Steps run in plan order and the whole plan is settled to finality before
     // this returns; see the runner.
     return await executeTransactionPlanSequentially({
-      rpc, plan: planned, timeoutMs: FINALITY_TIMEOUT_MS, onSubmitted: submitted,
+      rpc, plan: planned, timeoutMs: remainingFinalityMs(), onSubmitted: submitted,
       signatureMismatchError: () =>
         new WorkspaceReserveInitializationError("reserve_confidential_funding_signature_mismatch", 409),
       prepare: async (message) => {
@@ -286,7 +298,7 @@ export async function assertWorkspaceReserveFundingGasTankReady(
   if (!gasTank?.address) {
     throw new WorkspaceReserveInitializationError("reserve_gas_tank_not_initialized", 409);
   }
-  const rpc = createSolanaRpc(rpcEndpoint());
+  const rpc = createServerSolanaRpc(rpcEndpoint());
   await assertGasTankCanFundReserveSetup({
     rpc,
     gasTankAddress: gasTank.address,
@@ -512,7 +524,7 @@ async function withReserveContext<T>(
     if (signer.address !== reserve.address) {
       throw new WorkspaceReserveInitializationError("workspace_reserve_key_mismatch", 503);
     }
-    const rpc = createSolanaRpc(rpcEndpoint());
+    const rpc = createServerSolanaRpc(rpcEndpoint());
     const mintAddress = address(mint);
     const mintAccount = (await fetchMint(rpc, mintAddress)).data;
     if (!confidentialMintIsAvailable(mintAccount)) {
@@ -987,14 +999,31 @@ function storedReserveFundingBalance(value: unknown, fallback: bigint): bigint {
   return BigInt(value);
 }
 
-/** Converts a verified public Reserve credit into pending and then spendable confidential funds. */
-export async function completeWorkspaceReserveConfidentialFunding(input: {
+type WorkspaceReserveConfidentialFundingInput = {
   db: Database;
   workspaceId: string;
   fallbackAuthorityAddress: string;
   amountBaseUnits: string;
   wrapSignature: string;
-}): Promise<WorkspaceReserveConfidentialFundingResult> {
+};
+
+/**
+ * Converts a verified public Reserve credit into pending and then spendable
+ * confidential funds. One request can run several of the deposit, apply and
+ * pre-apply transactions, and together they wait within one request budget.
+ */
+export function completeWorkspaceReserveConfidentialFunding(
+  input: WorkspaceReserveConfidentialFundingInput
+): Promise<WorkspaceReserveConfidentialFundingResult> {
+  return withRequestFinalityBudget(
+    () => completeWorkspaceReserveConfidentialFundingWithinBudget(input),
+    SETUP_REQUEST_FINALITY_BUDGET_MS
+  );
+}
+
+async function completeWorkspaceReserveConfidentialFundingWithinBudget(
+  input: WorkspaceReserveConfidentialFundingInput
+): Promise<WorkspaceReserveConfidentialFundingResult> {
   if (
     !/^[1-9][0-9]{0,19}$/.test(input.amountBaseUnits) ||
     BigInt(input.amountBaseUnits) > MAX_CONFIDENTIAL_DEPOSIT_BASE_UNITS ||
@@ -1786,12 +1815,31 @@ async function inspectTokenAccount(input: {
   };
 }
 
-/** Creates the reserve-owned confidential token account and binds the program reserve only to a verified WorkspaceState. */
-export async function initializeWorkspaceConfidentialReserveAccount(
+/**
+ * Creates the reserve-owned confidential token account and binds the program
+ * reserve only to a verified WorkspaceState. One request can wait for an earlier
+ * attempt and then run both setup transactions, and together they wait within one
+ * request budget.
+ */
+export function initializeWorkspaceConfidentialReserveAccount(
   db: Database,
   workspaceId: string,
   fallbackAuthorityAddress: string,
   continuation: { signature?: string | null; phase?: WorkspaceReservePhase | null } = {}
+): Promise<WorkspaceConfidentialReserveResult> {
+  return withRequestFinalityBudget(
+    () => initializeWorkspaceConfidentialReserveAccountWithinBudget(
+      db, workspaceId, fallbackAuthorityAddress, continuation
+    ),
+    SETUP_REQUEST_FINALITY_BUDGET_MS
+  );
+}
+
+async function initializeWorkspaceConfidentialReserveAccountWithinBudget(
+  db: Database,
+  workspaceId: string,
+  fallbackAuthorityAddress: string,
+  continuation: { signature?: string | null; phase?: WorkspaceReservePhase | null }
 ): Promise<WorkspaceConfidentialReserveResult> {
   const result = await withReserveContext(db, workspaceId, fallbackAuthorityAddress, async (input) => {
     const feePayerSigner = input.feePayerSigner;

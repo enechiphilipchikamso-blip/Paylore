@@ -16,9 +16,11 @@ vi.mock("next/navigation", () => ({
 import {
   canFundReserveWithOrdinaryUsdc,
   canStartOrdinaryUsdcReserveFunding,
+  getReserveFundingBusyText,
   getReserveFundingOutcomeMessage,
   gasTankAllowsReserveInitialization,
   getReserveActionErrorMessage,
+  getReserveSetupPendingMessage,
   ReserveActions,
   ReserveAmount,
   reserveFundingStepIndex
@@ -288,5 +290,31 @@ describe("ReserveActions readable amounts and layout", () => {
     expect(html).toContain('aria-labelledby="reserve-setup-heading"');
     expect(html).toMatch(/reserve-setup__item[\s\S]*Initialize confidential reserve[\s\S]*reserve-setup__item[\s\S]*Verify encrypted backup/);
     expect(html).toContain('class="reserve-privacy"');
+  });
+});
+
+describe("ReserveActions pending wording while Paylore re-checks", () => {
+  it("keeps the earlier setup wording for each setup transaction and stays neutral when the step is unknown", () => {
+    expect(getReserveSetupPendingMessage("account_setup")).toBe(
+      "The reserve confidential-account setup transaction is awaiting finality. Check this same attempt before starting another."
+    );
+    expect(getReserveSetupPendingMessage("program_configure")).toBe(
+      "The Payroll Program reserve configuration is awaiting finality. Check this same attempt before starting another."
+    );
+    const unknown = getReserveSetupPendingMessage(null);
+    expect(unknown).toBe(getReserveSetupPendingMessage(undefined));
+    expect(unknown).not.toContain("confidential-account");
+    expect(unknown).not.toContain("Payroll Program");
+    expect(unknown).toContain("Check this same attempt before starting another");
+  });
+
+  it("names the funding step that is running, and the wallet step only before any operation is saved", () => {
+    expect(getReserveFundingBusyText("wrap_pending", true)).toContain("wrap transaction");
+    expect(getReserveFundingBusyText("wrap_verified", true)).toContain("verified wrap");
+    expect(getReserveFundingBusyText("preapply", true)).toContain("earlier pending");
+    expect(getReserveFundingBusyText("deposit", true)).toContain("Depositing");
+    expect(getReserveFundingBusyText("apply", true)).toContain("Applying the new confidential balance");
+    expect(getReserveFundingBusyText(undefined, true)).toContain("continuing the submitted Reserve funding");
+    expect(getReserveFundingBusyText(undefined, false)).toContain("preparing the wallet transaction");
   });
 });

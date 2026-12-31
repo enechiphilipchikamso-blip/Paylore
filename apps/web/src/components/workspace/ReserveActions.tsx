@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -11,6 +11,7 @@ import {
 } from "@solana/kit";
 import { isWalletCancellation } from "../auth/walletErrors";
 import { findAuthenticatedWallet } from "./authenticated-wallet";
+import { isStillFinalizing, resumeWhileFinalizing } from "./automatic-resume";
 import { wrapOrdinaryUsdcIntoReserve } from "./confidential-account-transaction";
 import { buildWorkspaceInitializationTransaction } from "./payroll-program-transaction";
 import { waitForTransactionFinality } from "./payroll-transaction-finality";
@@ -26,6 +27,54 @@ type GasTankReservePreflight = {
 };
 
 type ReserveFundingPhase = "wrap_pending" | "wrap_verified" | "preapply" | "deposit" | "apply";
+
+/** What the Reserve route answers to a key-custody or confidential-setup request. */
+type ReserveActionResult = {
+  status?: string;
+  error?: string;
+  signature?: string | null;
+  phase?: ReservePhase | null;
+  tokenAccount?: string | null;
+  confidentialTransferReady?: boolean;
+  publicBalanceBaseUnits?: string;
+  availableBalanceBaseUnits?: string;
+  pendingBalanceBaseUnits?: string;
+  fundingState?: "unfunded" | "public_funds_available" | "pending_confidential_balance" | "confidential_funds_available";
+  programReserveConfigured?: boolean;
+  workspaceInitialization?: {
+    authorityAddress: string;
+    workspaceAddress: string;
+    programId: string;
+    gasTankAddress?: string | null;
+  };
+  created?: boolean;
+  restoredAt?: string | null;
+};
+
+/** What the funding route answers to a "verify" request. */
+type ReserveFundingVerification = {
+  status?: "pending" | "confidential_balance_verified";
+  error?: string;
+  phase?: ReserveFundingPhase;
+  stage?: string;
+};
+
+/** One answer to a Reserve request: what the server said, or the failure to reach it. */
+type ReserveAnswer<Result> =
+  | { response: Response; result: Result | null; failure?: undefined }
+  | { response: null; result: null; failure: unknown };
+
+/** Consecutive failures to reach the server after which re-checking stops. */
+const MAX_CONSECUTIVE_NETWORK_FAILURES = 3;
+
+/** What to tell the administrator while a Reserve setup transaction is still finalizing. */
+export function getReserveSetupPendingMessage(phase: ReservePhase | null | undefined): string {
+  return phase === "account_setup"
+    ? "The reserve confidential-account setup transaction is awaiting finality. Check this same attempt before starting another."
+    : phase === "program_configure"
+      ? "The Payroll Program reserve configuration is awaiting finality. Check this same attempt before starting another."
+      : "The reserve setup is awaiting finality. Check this same attempt before starting another.";
+}
 
 export function getReserveFundingOutcomeMessage(input: {
   status: "pending" | "confidential_balance_verified" | "error";
@@ -334,6 +383,29 @@ const FUNDING_STEPS = [
   "Apply to the available confidential balance"
 ] as const;
 
+/** What the page says while a funding request is running, by the step the operation has reached. */
+export function getReserveFundingBusyText(
+  phase: ReserveFundingPhase | undefined,
+  hasSavedOperation: boolean
+): string {
+  switch (phase) {
+    case "wrap_pending":
+      return "Checking the finalized ordinary-USDC wrap transaction…";
+    case "wrap_verified":
+      return "Preparing the verified wrap for confidential deposit…";
+    case "preapply":
+      return "Applying the Reserve's earlier pending confidential balance…";
+    case "deposit":
+      return "Depositing wrapped USDC into the confidential pending balance…";
+    case "apply":
+      return "Applying the new confidential balance…";
+    default:
+      return hasSavedOperation
+        ? "Verifying and continuing the submitted Reserve funding…"
+        : "Checking USDC and preparing the wallet transaction…";
+  }
+}
+
 /** Index of the funding step still in progress; earlier steps are finalized and verified. */
 export function reserveFundingStepIndex(phase: ReserveFundingPhase | undefined): number {
   switch (phase) {
@@ -425,6 +497,13 @@ export function ReserveActions({
     phase?: ReserveFundingPhase;
     stage?: string;
   } | null>(null);
+  const [setupProgress, setSetupProgress] = useState("");
+  const [fundingProgress, setFundingProgress] = useState("");
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const loadOnChainState = useCallback(async () => {
     const response = await fetch(
@@ -538,42 +617,89 @@ export function ReserveActions({
     setBusy(true);
     setActiveAction(action);
     setNotice(null);
+    setSetupProgress("");
     try {
-      const response = await fetch(
-        `/api/workspaces/${workspaceId}/settings/reserve`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          credentials: "same-origin",
-          body: JSON.stringify({
-            action,
-            ...(action === "initialize_confidential"
-              ? { signature: setupSignature, phase: setupPhase }
-              : {})
-          })
-        }
-      );
-      const result = await response.json().catch(() => null) as {
-        status?: string;
-        error?: string;
-        signature?: string | null;
-        phase?: ReservePhase | null;
-        tokenAccount?: string | null;
-        confidentialTransferReady?: boolean;
-        publicBalanceBaseUnits?: string;
-        availableBalanceBaseUnits?: string;
-        pendingBalanceBaseUnits?: string;
-        fundingState?: "unfunded" | "public_funds_available" | "pending_confidential_balance" | "confidential_funds_available";
-        programReserveConfigured?: boolean;
-        workspaceInitialization?: {
-          authorityAddress: string;
-          workspaceAddress: string;
-          programId: string;
-          gasTankAddress?: string | null;
-        };
-        created?: boolean;
-        restoredAt?: string | null;
-      } | null;
+      // A setup request ends after a fixed short time and answers "pending" while the
+      // network finalizes a setup transaction, keeping that transaction's signature.
+      // Sending the request again with that signature continues the same attempt (it
+      // never submits a second transaction), which is what "Check reserve initialization
+      // status" does, so the page does it itself. A retry right after the workspace
+      // initialization starts from a clean slate: the server has just cleared the attempt.
+      let signature = retryingWorkspace ? null : setupSignature;
+      let phase = retryingWorkspace ? null : setupPhase;
+      let consecutiveNetworkFailures = 0;
+      const outcome = await resumeWhileFinalizing<ReserveAnswer<ReserveActionResult>>({
+        check: async (previous) => {
+          try {
+            const response = await fetch(
+              `/api/workspaces/${workspaceId}/settings/reserve`,
+              {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                credentials: "same-origin",
+                body: JSON.stringify({
+                  action,
+                  ...(action === "initialize_confidential" ? { signature, phase } : {})
+                })
+              }
+            );
+            const result = await response.json().catch(() => null) as ReserveActionResult | null;
+            consecutiveNetworkFailures = 0;
+            if (action === "initialize_confidential") {
+              // The next request continues from the setup step this answer reports.
+              signature = result?.signature ?? signature;
+              phase = result?.phase ?? phase;
+            }
+            return {
+              again: action === "initialize_confidential" &&
+                isStillFinalizing(response.status, result),
+              value: { response, result }
+            };
+          } catch (failure) {
+            consecutiveNetworkFailures += 1;
+            // Only a setup that was already running is worth waiting for: a first request
+            // that never reached the server, or a network that stays down, is a final answer.
+            return {
+              again: previous !== undefined &&
+                consecutiveNetworkFailures < MAX_CONSECUTIVE_NETWORK_FAILURES,
+              value: { response: null, result: null, failure }
+            };
+          }
+        },
+        onWaiting: (_answer, checkNumber, maxChecks) => {
+          if (!mounted.current) return;
+          setSetupSignature(signature);
+          setSetupPhase(phase);
+          setSetupProgress(
+            `Still finalizing on the network. Paylore checks again automatically (check ${checkNumber} of ${maxChecks - 1}); keep this page open.`
+          );
+        },
+        isCancelled: () => !mounted.current
+      });
+      if (outcome.stoppedBecause === "cancelled") return;
+
+      const answer = outcome.value;
+      if (answer.response === null) {
+        throw answer.failure;
+      }
+      const { response, result } = answer;
+
+      if (action === "initialize_confidential" && isStillFinalizing(response.status, result)) {
+        // Still finalizing after every automatic check: keep the signature so the button
+        // continues this same attempt, and say that the page has stopped checking.
+        const pendingPhase = result?.phase ?? phase;
+        setSetupSignature(result?.signature ?? signature);
+        setSetupPhase(pendingPhase);
+        const pendingText = getReserveSetupPendingMessage(pendingPhase);
+        setNotice({
+          state: "partial",
+          text: outcome.stoppedBecause === "limit"
+            ? `${pendingText} Paylore checked automatically for several minutes and stopped; press Check reserve initialization status to continue.`
+            : pendingText
+        });
+        await refreshOnChainState();
+        return;
+      }
 
       if (!response.ok) {
         setNotice({
@@ -584,18 +710,6 @@ export function ReserveActions({
       }
 
       if (action === "initialize_confidential") {
-        if (result?.status === "pending") {
-          setSetupSignature(result.signature ?? setupSignature);
-          setSetupPhase(result.phase ?? setupPhase);
-          setNotice({
-            state: "partial",
-            text: result.phase === "account_setup"
-              ? "The reserve confidential-account setup transaction is awaiting finality. Check this same attempt before starting another."
-              : "The Payroll Program reserve configuration is awaiting finality. Check this same attempt before starting another."
-          });
-          await refreshOnChainState();
-          return;
-        }
         if (result?.status === "retry_ready") {
           setSetupSignature(null);
           setSetupPhase(null);
@@ -691,8 +805,11 @@ export function ReserveActions({
           : "Reserve unavailable — try again. No private-key material is shown here."
       });
     } finally {
-      setBusy(false);
-      setActiveAction(null);
+      if (mounted.current) {
+        setBusy(false);
+        setActiveAction(null);
+        setSetupProgress("");
+      }
     }
   }
 
@@ -711,6 +828,7 @@ export function ReserveActions({
     }
     setFundingBusy(true);
     setFundingNotice(null);
+    setFundingProgress("");
     let walletSubmissionStarted = false;
     let activeSignature = pendingWrap?.signature ?? null;
     try {
@@ -760,36 +878,88 @@ export function ReserveActions({
         walletSubmissionStarted = false;
       }
 
-      const verificationResponse = await fetch(
-        "/api/workspaces/" + workspaceId + "/settings/reserve/funding",
-        {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            action: "verify",
+      // A funding request ends after a fixed short time and answers "pending" while the
+      // network finalizes the current step, keeping that step. Sending the same verify
+      // request again continues the same operation (it never wraps or deposits twice),
+      // which is what "Continue confidential funding" does, so the page does it itself.
+      const verifiedSignature: string = activeSignature;
+      const rememberStep = (phase: ReserveFundingPhase | undefined, stage: string | undefined) => {
+        setPendingWrap((current) => {
+          const same = current?.signature === verifiedSignature;
+          return {
+            signature: verifiedSignature,
             amountBaseUnits,
-            signature: activeSignature
-          })
-        }
-      );
-      const verification = await verificationResponse.json().catch(() => null) as {
-        status?: "pending" | "confidential_balance_verified";
-        error?: string;
-        phase?: ReserveFundingPhase;
-        stage?: string;
-      } | null;
-      if (verificationResponse.status === 202 || verification?.status === "pending") {
-        setPendingWrap({
-          signature: activeSignature,
-          amountBaseUnits,
-          phase: verification?.phase,
-          stage: verification?.stage
+            phase: phase ?? (same ? current.phase : undefined),
+            stage: stage ?? (same ? current.stage : undefined)
+          };
         });
-        setFundingNotice(getReserveFundingOutcomeMessage({
+      };
+      let consecutiveNetworkFailures = 0;
+      const outcome = await resumeWhileFinalizing<ReserveAnswer<ReserveFundingVerification>>({
+        check: async (previous) => {
+          try {
+            const response = await fetch(
+              "/api/workspaces/" + workspaceId + "/settings/reserve/funding",
+              {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  action: "verify",
+                  amountBaseUnits,
+                  signature: verifiedSignature
+                })
+              }
+            );
+            const result = await response.json().catch(() => null) as ReserveFundingVerification | null;
+            consecutiveNetworkFailures = 0;
+            return {
+              again: isStillFinalizing(response.status, result),
+              value: { response, result }
+            };
+          } catch (failure) {
+            consecutiveNetworkFailures += 1;
+            // Only a funding that was already running is worth waiting for: a first request
+            // that never reached the server, or a network that stays down, is a final answer.
+            return {
+              again: previous !== undefined &&
+                consecutiveNetworkFailures < MAX_CONSECUTIVE_NETWORK_FAILURES,
+              value: { response: null, result: null, failure }
+            };
+          }
+        },
+        onWaiting: (answer, checkNumber, maxChecks) => {
+          if (!mounted.current) return;
+          // Show the step the server reports, so the progress list moves as steps finalize.
+          rememberStep(answer.result?.phase, answer.result?.stage);
+          setFundingProgress(
+            `Still finalizing on the network. Paylore checks again automatically (check ${checkNumber} of ${maxChecks - 1}); keep this page open.`
+          );
+        },
+        isCancelled: () => !mounted.current
+      });
+      if (outcome.stoppedBecause === "cancelled") return;
+
+      const answer = outcome.value;
+      if (answer.response === null) {
+        throw answer.failure;
+      }
+      const verificationResponse = answer.response;
+      const verification = answer.result;
+      if (isStillFinalizing(verificationResponse.status, verification)) {
+        // Still finalizing after every automatic check: keep the operation so the button
+        // continues it, and say that the page has stopped checking.
+        rememberStep(verification?.phase, verification?.stage);
+        const pendingNotice = getReserveFundingOutcomeMessage({
           status: "pending",
           phase: verification?.phase
-        }));
+        });
+        setFundingNotice(outcome.stoppedBecause === "limit"
+          ? {
+              ...pendingNotice,
+              text: `${pendingNotice.text} Paylore checked automatically for several minutes and stopped; press Continue confidential funding to continue.`
+            }
+          : pendingNotice);
         await refreshOnChainState();
         return;
       }
@@ -829,7 +999,9 @@ export function ReserveActions({
         setPendingWrap({ signature: signatureFromError, amountBaseUnits });
         setFundingNotice(getReserveFundingOutcomeMessage({ status: "pending" }));
       } else if (activeSignature && !isWalletCancellation(error)) {
-        setPendingWrap(pendingWrap ?? { signature: activeSignature, amountBaseUnits });
+        const signature = activeSignature;
+        // Keep the step the page already reached while it was checking, if any.
+        setPendingWrap((current) => current ?? { signature, amountBaseUnits });
         setFundingNotice(getReserveFundingOutcomeMessage({
           status: "error",
           errorCode: message
@@ -854,7 +1026,10 @@ export function ReserveActions({
             });
       }
     } finally {
-      setFundingBusy(false);
+      if (mounted.current) {
+        setFundingBusy(false);
+        setFundingProgress("");
+      }
     }
   }
 
@@ -865,6 +1040,7 @@ export function ReserveActions({
     gasTankPreflight.status
   ) && Boolean(onChainAccount.tokenAccount);
   const fundingStep = reserveFundingStepIndex(pendingWrap?.phase);
+  const fundingBusyText = getReserveFundingBusyText(pendingWrap?.phase, pendingWrap !== null);
   const setupBusy = busy && (activeAction === "restore" || activeAction === "initialize_confidential");
 
   return (
@@ -1035,19 +1211,8 @@ export function ReserveActions({
                 {fundingBusy ? (
                   <p className="loading-indicator" role="status">
                     <span className="loading-indicator__icon" aria-hidden="true" />
-                    {pendingWrap?.phase === "wrap_pending"
-                      ? "Checking the finalized ordinary-USDC wrap transaction…"
-                      : pendingWrap?.phase === "wrap_verified"
-                        ? "Preparing the verified wrap for confidential deposit…"
-                        : pendingWrap?.phase === "preapply"
-                          ? "Applying the Reserve's earlier pending confidential balance…"
-                          : pendingWrap?.phase === "deposit"
-                            ? "Depositing wrapped USDC into the confidential pending balance…"
-                            : pendingWrap?.phase === "apply"
-                              ? "Applying the new confidential balance…"
-                              : pendingWrap
-                                ? "Verifying and continuing the submitted Reserve funding…"
-                                : "Checking USDC and preparing the wallet transaction…"}
+                    {fundingBusyText}
+                    {fundingProgress ? ` ${fundingProgress}` : ""}
                   </p>
                 ) : fundingNotice ? (
                   <div className="state-callout" data-state={fundingNotice.state}
@@ -1112,6 +1277,7 @@ export function ReserveActions({
                     : setupPhase === "program_configure"
                       ? "Verifying the Paylore Program reserve…"
                       : "Configuring the reserve confidential account…"}
+                  {activeAction === "initialize_confidential" && setupProgress ? ` ${setupProgress}` : ""}
                 </p>
               ) : null}
             </section>

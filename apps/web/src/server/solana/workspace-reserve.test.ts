@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   assertWorkspaceReserveFundingGasTankReady,
   completeWorkspaceReserveConfidentialFunding,
@@ -7,6 +7,7 @@ import {
   initializeWorkspaceConfidentialReserveAccount,
   WorkspaceReserveInitializationError
 } from "./workspace-reserve";
+import { SETUP_REQUEST_FINALITY_BUDGET_MS, withRequestFinalityBudget } from "./request-finality-budget";
 
 const h = vi.hoisted(() => ({
   tokenProgram: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
@@ -46,6 +47,9 @@ const h = vi.hoisted(() => ({
   attachCalls: [] as Array<{phase:string;signature:string}>,
   clearCalls: [] as Array<{phase:string;signature:string}>,
   signatureFinality: {} as Record<string, "finalized" | "failed" | "pending">,
+  /** How long after it is submitted the transaction signed as "1".repeat(64) takes to finalize. */
+  finalityDelayMs: 0,
+  lastSubmittedAt: 0,
   feeReservationCalls: [] as unknown[],
   feeReservationResult: "reserved" as string,
   beginBarrierEnabled: false,
@@ -160,6 +164,8 @@ function reset(): void {
     attachCalls: [],
     clearCalls: [],
     signatureFinality: {},
+    finalityDelayMs: 0,
+    lastSubmittedAt: 0,
     feeReservationCalls: [],
     feeReservationResult: "reserved",
     beginBarrierEnabled: false,
@@ -196,6 +202,10 @@ vi.mock("@solana/kit", () => ({
       send: async () => ({
         value: signatures.map((signature) => {
           const finality = h.signatureFinality[signature] ?? "finalized";
+          if (finality === "finalized" && signature === "1".repeat(64) &&
+              Date.now() - h.lastSubmittedAt < h.finalityDelayMs) {
+            return { confirmationStatus: "confirmed", err: null };
+          }
           if (finality === "failed") {
             return { confirmationStatus: "finalized", err: { InstructionError: [0, "Custom"] } };
           }
@@ -230,6 +240,7 @@ vi.mock("@solana/kit", () => ({
         if (h.sendTransactionError) throw h.sendTransactionError;
         const step = getPlanStep(h.currentPlan);
         h.submittedSteps.push(step);
+        h.lastSubmittedAt = Date.now();
         if (step === "account_setup") {
           h.setupCalls++;
           h.accountReady = true;
@@ -1374,4 +1385,104 @@ describe("workspace confidential reserve initialization", () => {
     });
   });
 
+});
+
+describe("Reserve requests share one finality budget", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Runs one request on the fake clock and reports how much of it the request used. */
+  async function runOnFakeClock<T>(request: Promise<T>): Promise<{ value: T; elapsedMs: number }> {
+    const startedAt = Date.now();
+    let settled = false;
+    const tracked = request.finally(() => { settled = true; });
+    tracked.catch(() => undefined);
+    while (!settled && Date.now() - startedAt < 180_000) {
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    return { value: await tracked, elapsedMs: Date.now() - startedAt };
+  }
+
+  const fundingRequest = () => completeWorkspaceReserveConfidentialFunding({
+    db: {} as any,
+    workspaceId: "workspace-a",
+    fallbackAuthorityAddress: h.authority,
+    amountBaseUnits: "1000000",
+    wrapSignature: "s".repeat(88)
+  });
+
+  it("ends a setup that waits for two transactions inside one budget, then lets the next request finish the second", async () => {
+    vi.useFakeTimers();
+    h.accountReady = false;
+    h.finalityDelayMs = 30_000;
+
+    const first = await runOnFakeClock(initializeWorkspaceConfidentialReserveAccount(
+      {} as any, "workspace-a", h.authority
+    ));
+
+    // The account setup takes 30 seconds. The configuration only gets what is left of
+    // the budget, so the request answers in time instead of waiting a second 30 seconds
+    // and being cut off by the platform at 60.
+    expect(first.value).toMatchObject({
+      status: "pending",
+      phase: "program_configure",
+      signature: "1".repeat(64)
+    });
+    expect(first.elapsedMs).toBeLessThanOrEqual(SETUP_REQUEST_FINALITY_BUDGET_MS + 1_000);
+    expect(h.submittedSteps).toEqual(["account_setup", "program_configure"]);
+
+    const second = await runOnFakeClock(initializeWorkspaceConfidentialReserveAccount(
+      {} as any, "workspace-a", h.authority, { signature: "1".repeat(64), phase: "program_configure" }
+    ));
+    expect(second.value).toMatchObject({ status: "program_configured" });
+    expect(second.elapsedMs).toBeLessThanOrEqual(SETUP_REQUEST_FINALITY_BUDGET_MS + 1_000);
+    expect(h.submittedSteps).toEqual(["account_setup", "program_configure"]);
+    expect(h.configCalls).toBe(1);
+  });
+
+  it("ends a funding that waits for the deposit and the apply inside one budget, then lets the next request finish the apply", async () => {
+    vi.useFakeTimers();
+    h.reserveConfigured = true;
+    h.publicBalanceBaseUnits = 5_000_000n;
+    h.availableBalanceBaseUnits = 250_000n;
+    h.finalityDelayMs = 25_000;
+
+    const first = await runOnFakeClock(fundingRequest());
+
+    expect(first.value).toMatchObject({ status: "pending", phase: "apply" });
+    expect(first.elapsedMs).toBeLessThanOrEqual(SETUP_REQUEST_FINALITY_BUDGET_MS + 1_000);
+    expect(h.submittedSteps).toEqual(["deposit", "apply"]);
+
+    // A request that resumes a stored apply only reads its status, so it answers at once:
+    // still pending while the apply is not final, verified once it is.
+    const early = await runOnFakeClock(fundingRequest());
+    expect(early.value).toMatchObject({ status: "pending", phase: "apply" });
+    expect(early.elapsedMs).toBeLessThanOrEqual(1_000);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    const later = await runOnFakeClock(fundingRequest());
+    expect(later.value).toMatchObject({
+      status: "confidential_balance_verified",
+      availableBalanceBaseUnits: "1250000"
+    });
+    expect(later.elapsedMs).toBeLessThanOrEqual(1_000);
+    // Every later request continued the same apply; none sent another one.
+    expect(h.submittedSteps).toEqual(["deposit", "apply"]);
+  });
+
+  it("still reads the status of an earlier attempt when the request's budget is already spent", async () => {
+    await withRequestFinalityBudget(() => initializeWorkspaceConfidentialReserveAccount(
+      {} as any, "workspace-a", h.authority,
+      { signature: "prior-account-setup-signature", phase: "account_setup" }
+    ), 0);
+
+    // The earlier signature had already finalized, so it is recognised as finished and
+    // cleared even though there was no time left to wait for anything.
+    expect(h.clearCalls[0]).toEqual({
+      workspaceId: "workspace-a",
+      phase: "account_setup",
+      signature: "prior-account-setup-signature"
+    });
+  });
 });

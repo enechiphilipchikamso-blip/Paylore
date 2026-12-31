@@ -1,9 +1,10 @@
 "use client";
 
+import { isStillFinalizing, resumeWhileFinalizing } from "./automatic-resume";
 import { describeGasTankError } from "./gas-tank-error-messages";
 import { describeClientError } from "./client-error-message";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 type RecoveryReason =
   | "incorrect_allocation"
@@ -12,6 +13,24 @@ type RecoveryReason =
   | "other";
 
 type RecoveryPhase = "proof_setup" | "reserve_balance_apply" | "recovery";
+
+type RecoveryResult = {
+  status?: string;
+  signature?: string | null;
+  phase?: RecoveryPhase | null;
+  error?: string;
+  message?: string;
+  warning?: string;
+  valueTransferred?: boolean;
+} | null;
+
+/** One answer to a recovery request: what the server said, or the failure to reach it. */
+type RecoveryAnswer =
+  | { response: Response; result: RecoveryResult; failure?: undefined }
+  | { response: null; result: null; failure: unknown };
+
+/** Consecutive failures to reach the server after which re-checking stops. */
+const MAX_CONSECUTIVE_NETWORK_FAILURES = 3;
 
 const RECOVERY_REASON_OPTIONS: Array<{ value: RecoveryReason; label: string }> = [
   { value: "incorrect_allocation", label: "Incorrect allocation" },
@@ -65,6 +84,11 @@ export function PayrollRecoveryAction({
     state: "success" | "error" | "partial";
     text: string;
   } | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -131,39 +155,81 @@ export function PayrollRecoveryAction({
       : "Preparing confidential reserve recovery…");
 
     try {
-      const response = await fetch(
-        `/api/workspaces/${workspaceId}/payroll/runs/${runId}/allocations/${allocationId}/recovery`,
-        {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            reason: reason || "payroll_correction",
-            note: reason === "other" ? recoveryNote : null,
-            signature: pendingSignature,
-            phase: pendingPhase
-          })
-        }
-      );
-      const result = await response.json().catch(() => null) as {
-        status?: string;
-        signature?: string | null;
-        phase?: RecoveryPhase | null;
-        error?: string;
-        message?: string;
-        warning?: string;
-        valueTransferred?: boolean;
-      } | null;
+      // A request ends after a fixed short time and answers "pending" while the network
+      // finalizes a step, keeping that step's signature. Sending the request again with
+      // that signature continues the same recovery (it never starts a second transfer),
+      // which is what "Check recovery status" does, so the page does it itself.
+      let signature = pendingSignature;
+      let phase = pendingPhase;
+      let consecutiveNetworkFailures = 0;
+      const outcome = await resumeWhileFinalizing<RecoveryAnswer>({
+        check: async (previous) => {
+          try {
+            const response = await fetch(
+              `/api/workspaces/${workspaceId}/payroll/runs/${runId}/allocations/${allocationId}/recovery`,
+              {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  reason: reason || "payroll_correction",
+                  note: reason === "other" ? recoveryNote : null,
+                  signature,
+                  phase
+                })
+              }
+            );
+            const result = await response.json().catch(() => null) as RecoveryResult;
+            consecutiveNetworkFailures = 0;
+            // The next request continues from the step this answer reports.
+            signature = result?.signature ?? signature;
+            phase = result?.phase ?? phase;
+            return {
+              again: isStillFinalizing(response.status, result),
+              value: { response, result }
+            };
+          } catch (failure) {
+            consecutiveNetworkFailures += 1;
+            // Only a recovery that was already running is worth waiting for: a first
+            // request that never reached the server, or a network that stays down, is a final answer.
+            return {
+              again: previous !== undefined &&
+                consecutiveNetworkFailures < MAX_CONSECUTIVE_NETWORK_FAILURES,
+              value: { response: null, result: null, failure }
+            };
+          }
+        },
+        onWaiting: (_answer, checkNumber, maxChecks) => {
+          if (!mounted.current) return;
+          setPendingSignature(signature);
+          setPendingPhase(phase ?? "recovery");
+          setReconciliationPending(true);
+          setProgress(
+            `Recovery is still finalizing on the network. Paylore checks again automatically (check ${checkNumber} of ${maxChecks - 1}); keep this page open.`
+          );
+        },
+        isCancelled: () => !mounted.current
+      });
+      if (outcome.stoppedBecause === "cancelled") return;
+
+      const answer = outcome.value;
+      if (answer.response === null) {
+        throw answer.failure;
+      }
+      const { response, result } = answer;
 
       if (response.status === 202 || result?.status === "pending") {
-        setPendingSignature(result?.signature ?? pendingSignature);
-        setPendingPhase(result?.phase ?? pendingPhase ?? "recovery");
+        setPendingSignature(result?.signature ?? signature);
+        setPendingPhase(result?.phase ?? phase ?? "recovery");
         setReconciliationPending(true);
         setProgress("");
+        const pendingText = result?.message ??
+          "Recovery is still being reconciled. Do not start another recovery. Check the existing attempt again.";
         setMessage({
           state: "partial",
-          text: result?.message ??
-            "Recovery is still being reconciled. Do not start another recovery. Check the existing attempt again."
+          text: outcome.stoppedBecause === "limit"
+            ? `${pendingText} Paylore checked automatically for several minutes and stopped; press Check recovery status to continue.`
+            : pendingText
         });
         return;
       }
@@ -245,7 +311,7 @@ export function PayrollRecoveryAction({
         )} The server may already have submitted the transfer; check the existing recovery status before starting another recovery.`
       });
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   }
 

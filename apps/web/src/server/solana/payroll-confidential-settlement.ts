@@ -2,7 +2,7 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 import {
-  AccountRole, addSignersToTransactionMessage, address, blockhash, createKeyPairSignerFromBytes, createSolanaRpc,
+  AccountRole, addSignersToTransactionMessage, address, blockhash, createKeyPairSignerFromBytes, type createSolanaRpc,
   createTransactionMessage,
   createTransactionPlanner, fetchEncodedAccount, getAddressEncoder,
   getBase64EncodedWireTransaction, getProgramDerivedAddress, isSome,
@@ -54,6 +54,7 @@ import {
   assertConfidentialStepAllowed,
   createConfidentialSequenceProgress
 } from "../../components/workspace/confidential-operation-sequence";
+import { createServerSolanaRpc } from "./bounded-rpc";
 import { configuredRpcEndpoint } from "./rpc-configured";
 import { remainingFinalityMs, withRequestFinalityBudget } from "./request-finality-budget";
 
@@ -510,7 +511,7 @@ export async function readPayrollAllocationClaimStatus(input: {
     authority: input.authorityAddress, workspaceId: input.workspaceId, programId: input.programId
   });
   const state = await readFinalizedClaimState({
-    rpc: createSolanaRpc(rpcEndpoint()),
+    rpc: createServerSolanaRpc(rpcEndpoint()),
     programId: input.programId,
     workspace,
     contributor: input.contributorAddress,
@@ -1252,7 +1253,7 @@ async function fundUnclaimedPayrollClaimEscrowWithinBudget(
           operationKey: `payroll-escrow-funding:${input.allocationId}`
         }
       );
-      const rpc = createSolanaRpc(rpcEndpoint());
+      const rpc = createServerSolanaRpc(rpcEndpoint());
       const gasBalance = await rpc.getBalance(gasSigner.address, { commitment: "confirmed" }).send();
       // @solana/kit returns lamports as a bigint; Number.isSafeInteger(bigint)
       // is always false, which previously rejected every funded Gas Tank.
@@ -1721,7 +1722,7 @@ async function settleContributorPayrollAllocationWithinBudget(
         operationKey: `payroll-claim-settlement:${input.allocationId}`
       }
     );
-    const rpc = createSolanaRpc(rpcEndpoint());
+    const rpc = createServerSolanaRpc(rpcEndpoint());
     const gasBalance = await rpc.getBalance(gasSigner.address, { commitment: "confirmed" }).send();
     // @solana/kit returns lamports as a bigint; Number.isSafeInteger(bigint)
     // is always false, which previously rejected every funded Gas Tank.

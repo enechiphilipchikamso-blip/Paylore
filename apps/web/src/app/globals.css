@@ -1237,7 +1237,7 @@ ul {
 .workspace-lock__scrim {
   position: absolute;
   inset: 0;
-  background: color-mix(in srgb, var(--color-background) 58%, transparent);
+  background: color-mix(in srgb, var(--color-page) 58%, transparent);
 }
 
 .workspace-lock__wallet {
@@ -1267,7 +1267,7 @@ ul {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-xl);
   background: var(--color-surface);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-md);
 }
 
 .workspace-lock__dialog h1,
@@ -1285,7 +1285,7 @@ ul {
   padding: var(--space-5);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
-  background: var(--color-background);
+  background: var(--color-page);
 }
 
 .workspace-lock__plan strong {
@@ -3081,7 +3081,7 @@ button[aria-busy="true"]::before {
 .contributor-compensation__metrics dd {
   min-width: 0;
   overflow-wrap: anywhere;
-  font-size: var(--font-size-base);
+  font-size: var(--font-size-md);
   font-weight: var(--font-weight-semibold);
 }
 

@@ -1,7 +1,7 @@
 import "server-only";
 
 import { createHash } from "node:crypto";
-import { address, createSolanaRpc, fetchEncodedAccount } from "@solana/kit";
+import { address, fetchEncodedAccount } from "@solana/kit";
 import {
   advanceWorkspaceReserveFundingOperation,
   beginWorkspaceReserveFundingOperation,
@@ -25,6 +25,7 @@ import {
   DEVNET_TOKEN_WRAP_EXPECTED
 } from "../../components/workspace/token-wrap-compatibility";
 import { loadPayloreConfig } from "../config";
+import { createServerSolanaRpc } from "./bounded-rpc";
 import { readSolanaRpc } from "./rpc";
 import { configuredRpcEndpoint } from "./rpc-configured";
 
@@ -132,7 +133,7 @@ async function resolveVerifiedContextP4(input: {
       throw new ReserveWrapFundingError("reserve_confidential_account_not_ready", 409);
     }
 
-    const rpc = createSolanaRpc(rpcEndpointP4());
+    const rpc = createServerSolanaRpc(rpcEndpointP4());
     const tokenWrapProgramAddress = config.TOKEN_WRAP_PROGRAM_ID;
     const wrappedMintAddress = config.PAYLORE_WRAPPED_USDC_MINT;
     const unwrappedMintAddress = DEVNET_TOKEN_WRAP_EXPECTED.unwrappedMintAddress;

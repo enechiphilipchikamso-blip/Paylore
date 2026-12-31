@@ -5,7 +5,7 @@ import {
   addSignersToTransactionMessage,
   blockhash,
   createKeyPairSignerFromBytes,
-  createSolanaRpc,
+  type createSolanaRpc,
   createTransactionMessage,
   createTransactionPlanner,
   fetchEncodedAccount,
@@ -53,15 +53,13 @@ import {
   openReserveKey,
   sealReserveKey
 } from "../reserve-crypto-policy";
+import { createServerSolanaRpc } from "./bounded-rpc";
 import { configuredRpcEndpoint } from "./rpc-configured";
+import {
+  remainingFinalityMs, SETUP_REQUEST_FINALITY_BUDGET_MS, withRequestFinalityBudget
+} from "./request-finality-budget";
 import { executeTransactionPlanSequentially } from "./sequential-plan-execution";
 
-/**
- * Synchronous Netlify functions stop at 60 seconds. Escrow setup waits for
- * finality inside the request only within this budget; anything slower is
- * returned as "pending" and resumed from the persisted signatures on retry.
- */
-const ESCROW_REQUEST_FINALITY_BUDGET_MS = 35_000;
 /** A blockhash expires in roughly 60–90 seconds; an unseen signature older than this was dropped. */
 const DROPPED_SIGNATURE_AFTER_MS = 3 * 60 * 1000;
 /** Matches the Token-2022 helper default so escrow accounts behave like every other confidential account. */
@@ -248,17 +246,36 @@ function escrowEnvelopeContext(workspaceId: string, allocationId: string): strin
   return `paylore:claim-escrow:v1:${workspaceId}:${allocationId}`;
 }
 
-/** Creates one reserve-owned confidential token account per allocation before its Claim PDA can be committed. */
-export async function preparePayrollClaimEscrowAccount(
+type PrepareEscrowInput = {
+  workspaceId: string;
+  runId: string;
+  allocationId: string;
+  authorityAddress: string;
+  programId: string;
+  mintAddress: string;
+};
+
+/**
+ * Creates one reserve-owned confidential token account per allocation before its
+ * Claim PDA can be committed. Synchronous Netlify functions stop at 60 seconds, so
+ * the waits for finality share one request budget (a caller that prepares several
+ * allocations in one request shares that budget by running them inside one
+ * `withRequestFinalityBudget`); anything slower is returned as "pending" and
+ * resumed from the persisted signatures on the next request.
+ */
+export function preparePayrollClaimEscrowAccount(
   db: Database,
-  input: {
-    workspaceId: string;
-    runId: string;
-    allocationId: string;
-    authorityAddress: string;
-    programId: string;
-    mintAddress: string;
-  }
+  input: PrepareEscrowInput
+): Promise<{ status: "ready" | "pending"; tokenAccountAddress: string }> {
+  return withRequestFinalityBudget(
+    () => preparePayrollClaimEscrowAccountWithinBudget(db, input),
+    SETUP_REQUEST_FINALITY_BUDGET_MS
+  );
+}
+
+async function preparePayrollClaimEscrowAccountWithinBudget(
+  db: Database,
+  input: PrepareEscrowInput
 ): Promise<{ status: "ready" | "pending"; tokenAccountAddress: string }> {
   const payroll = await getWorkspacePayrollRun(db, input.workspaceId, input.runId);
   const allocation = payroll?.allocations.find((candidate) => candidate.id === input.allocationId);
@@ -309,7 +326,7 @@ export async function preparePayrollClaimEscrowAccount(
     }
   }
   if (!escrow) throw new PayrollClaimEscrowError("payroll_claim_escrow_not_persisted", 503);
-  const finalityDeadline = Date.now() + ESCROW_REQUEST_FINALITY_BUDGET_MS;
+  const finalityDeadline = Date.now() + remainingFinalityMs();
   if (["ready", "funding", "funded", "settlement_pending", "recovery_pending", "claimed", "recovered"].includes(escrow.status)) {
     return { status: "ready", tokenAccountAddress: escrow.tokenAccountAddress };
   }
@@ -346,9 +363,9 @@ export async function preparePayrollClaimEscrowAccount(
           operationKey: `payroll-claim-escrow-setup:${input.allocationId}`
         }
       );
-      const balance = await createSolanaRpc(rpcEndpoint()).getBalance(gasTankSigner.address, { commitment: "confirmed" }).send();
+      const balance = await createServerSolanaRpc(rpcEndpoint()).getBalance(gasTankSigner.address, { commitment: "confirmed" }).send();
       if (balance.value <= 0) throw new PayrollClaimEscrowError("gas_tank_insufficient_balance", 409);
-      const rpc = createSolanaRpc(rpcEndpoint());
+      const rpc = createServerSolanaRpc(rpcEndpoint());
       const mintAddress = address(input.mintAddress);
       const mint = (await fetchMint(rpc, mintAddress)).data;
       if (mint.decimals !== 6) {

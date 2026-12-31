@@ -1,12 +1,29 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { isStillFinalizing, resumeWhileFinalizing } from "./automatic-resume";
 import { describeClientError } from "./client-error-message";
 import { describeGasTankError } from "./gas-tank-error-messages";
 import { describeFundingPending } from "./payroll-claim-escrow-funding-messages";
 
 type FundingStatus = "funded" | "pending" | "retry_ready" | "workspace_busy";
+
+type FundingResult = {
+  status?: FundingStatus;
+  signature?: string;
+  warning?: string;
+  stage?: string;
+  error?: string;
+} | null;
+
+/** One answer to a funding request: what the server said, or the failure to reach it. */
+type FundingAnswer =
+  | { response: Response; result: FundingResult; failure?: undefined }
+  | { response: null; result: null; failure: unknown };
+
+/** Fewest consecutive failures to reach the server after which re-checking stops. */
+const MAX_CONSECUTIVE_NETWORK_FAILURES = 3;
 
 /** Error codes raised after a funding transaction exists, so its result must be checked, not repeated. */
 const FUNDING_OUTCOME_UNKNOWN_CODES: ReadonlySet<string> = new Set([
@@ -29,10 +46,30 @@ export function PayrollClaimEscrowFundingAction({
   const router = useRouter();
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState(initiallyPending);
+  const [progress, setProgress] = useState("");
   const [message, setMessage] = useState<{
     state: "success" | "error" | "partial";
     text: string;
   } | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  async function requestFunding(): Promise<{ response: Response; result: FundingResult }> {
+    const response = await fetch(
+      `/api/workspaces/${workspaceId}/payroll/runs/${runId}/allocations/${allocationId}/fund-escrow`,
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: "{}"
+      }
+    );
+    const result = await response.json().catch(() => null) as FundingResult;
+    return { response, result };
+  }
 
   async function fundEscrow() {
     if (busy) return;
@@ -42,23 +79,58 @@ export function PayrollClaimEscrowFundingAction({
 
     setBusy(true);
     setMessage(null);
+    setProgress("");
     try {
-      const response = await fetch(
-        `/api/workspaces/${workspaceId}/payroll/runs/${runId}/allocations/${allocationId}/fund-escrow`,
-        {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "content-type": "application/json" },
-          body: "{}"
-        }
-      );
-      const result = await response.json().catch(() => null) as {
-        status?: FundingStatus;
-        signature?: string;
-        warning?: string;
-        stage?: string;
-        error?: string;
-      } | null;
+      // A request ends after a fixed short time and answers "pending" while the network
+      // finalizes the step. Asking again resumes the same funding (it never starts a
+      // second transfer), which is what "Check funding" does, so the page does it itself.
+      let consecutiveNetworkFailures = 0;
+      const outcome = await resumeWhileFinalizing<FundingAnswer>({
+        check: async (previous) => {
+          try {
+            const answer = await requestFunding();
+            consecutiveNetworkFailures = 0;
+            return {
+              again: isStillFinalizing(answer.response.status, answer.result),
+              value: answer
+            };
+          } catch (failure) {
+            consecutiveNetworkFailures += 1;
+            // Only a step that was already running is worth waiting for: a first request
+            // that never reached the server, or a network that stays down, is a final answer.
+            return {
+              again: previous !== undefined &&
+                consecutiveNetworkFailures < MAX_CONSECUTIVE_NETWORK_FAILURES,
+              value: { response: null, result: null, failure }
+            };
+          }
+        },
+        onWaiting: (_answer, checkNumber, maxChecks) => {
+          if (!mounted.current) return;
+          setPending(true);
+          setProgress(
+            `Funding is still finalizing on the network. Paylore checks again automatically (check ${checkNumber} of ${maxChecks - 1}); keep this page open.`
+          );
+        },
+        isCancelled: () => !mounted.current
+      });
+      if (outcome.stoppedBecause === "cancelled") return;
+      setProgress("");
+
+      const answer = outcome.value;
+      if (answer.response === null) {
+        setPending(true);
+        setMessage({
+          state: "partial",
+          text: describeClientError(
+            answer.failure,
+            "Claim escrow funding",
+            "The funding response was interrupted. Check the existing operation before retrying."
+          )
+        });
+        return;
+      }
+      const { response, result } = answer;
       if (response.ok && result?.status === "funded") {
         const cleanupPending = result.warning === "proof_context_cleanup_pending";
         setPending(cleanupPending);
@@ -73,9 +145,12 @@ export function PayrollClaimEscrowFundingAction({
       }
       if (result?.status === "pending") {
         setPending(true);
+        const pendingText = describeFundingPending(result.stage, result.signature);
         setMessage({
           state: "partial",
-          text: describeFundingPending(result.stage, result.signature)
+          text: outcome.stoppedBecause === "limit"
+            ? `${pendingText} Paylore checked automatically for several minutes and stopped; press Check funding to continue.`
+            : pendingText
         });
         return;
       }
@@ -112,18 +187,11 @@ export function PayrollClaimEscrowFundingAction({
             ? `The server's answer could not be read (HTTP ${response.status}), so the funding result is not known. Check the existing operation before starting another transfer.`
             : `Claim escrow funding could not be completed (HTTP ${response.status}).`
       });
-    } catch (error) {
-      setPending(true);
-      setMessage({
-        state: "partial",
-        text: describeClientError(
-          error,
-          "Claim escrow funding",
-          "The funding response was interrupted. Check the existing operation before retrying."
-        )
-      });
     } finally {
-      setBusy(false);
+      if (mounted.current) {
+        setProgress("");
+        setBusy(false);
+      }
     }
   }
 
@@ -138,6 +206,7 @@ export function PayrollClaimEscrowFundingAction({
       >
         {busy ? (pending ? "Checking funding…" : "Funding claim escrow…") : pending ? "Check funding" : "Fund claim escrow"}
       </button>
+      {progress ? <p role="status">{progress}</p> : null}
       {message ? (
         <div
           className="state-callout"

@@ -1881,6 +1881,15 @@ export async function requestContributorOffboarding(
   });
 }
 
+/**
+ * Allocation statuses that can never owe a contributor anything again. "claimed" was paid and
+ * "recovered" went back to the organization. "cancelled" is only ever written for allocations of
+ * a run cancelled before commitment (no Claim account and no transaction), so no money was ever
+ * committed to it. Workspace closure and payroll-run completion already read it this way; every
+ * "does this contributor still have open payroll?" question must use the same list.
+ */
+const SETTLED_PAYROLL_ALLOCATION_STATUSES = ["claimed", "recovered", "cancelled"];
+
 export async function hasOpenContributorPayrollAllocations(
   db: Database,
   workspaceId: string,
@@ -1893,7 +1902,7 @@ export async function hasOpenContributorPayrollAllocations(
       and(
         eq(payrollAllocations.workspaceId, workspaceId),
         eq(payrollAllocations.contributorId, contributorId),
-        notInArray(payrollAllocations.status, ["claimed", "recovered"])
+        notInArray(payrollAllocations.status, SETTLED_PAYROLL_ALLOCATION_STATUSES)
       )
     )
     .limit(1);
@@ -2140,7 +2149,7 @@ export async function completeContributorOffboarding(
         and(
           eq(payrollAllocations.workspaceId, input.workspaceId),
           eq(payrollAllocations.contributorId, input.contributorId),
-          notInArray(payrollAllocations.status, ["claimed", "recovered"])
+          notInArray(payrollAllocations.status, SETTLED_PAYROLL_ALLOCATION_STATUSES)
         )
       )
       .limit(1);
@@ -2415,7 +2424,7 @@ export async function cleanupEligibleContributorAssociations(
           and(
             eq(payrollAllocations.workspaceId, candidate.workspaceId),
             eq(payrollAllocations.contributorId, candidate.contributorId),
-            notInArray(payrollAllocations.status, ["claimed", "recovered"])
+            notInArray(payrollAllocations.status, SETTLED_PAYROLL_ALLOCATION_STATUSES)
           )
         )
         .limit(1);

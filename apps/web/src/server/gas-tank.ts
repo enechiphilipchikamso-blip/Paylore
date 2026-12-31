@@ -2,7 +2,6 @@ import "server-only";
 
 import {
   address,
-  createSolanaRpc,
   getAddressEncoder,
   getBase64EncodedWireTransaction,
   getSignatureFromTransaction,
@@ -28,6 +27,7 @@ import {
   restoreGasTankFromBackup,
   sealGasTankKey
 } from "./reserve-crypto-policy";
+import { createServerSolanaRpc } from "./solana/bounded-rpc";
 import { readSolanaRpc } from "./solana/rpc";
 import { inspectGasTankFundingTransaction } from "./gas-tank-policy";
 import { isExpectedGasTankFundingMessage } from "../components/workspace/gas-tank-funding-transaction";
@@ -356,7 +356,7 @@ export async function submitWorkspaceGasTankFunding(
 
   const signature = String(getSignatureFromTransaction(transaction));
   try {
-    const sent = await createSolanaRpc(fundingRpcEndpoint())
+    const sent = await createServerSolanaRpc(fundingRpcEndpoint())
       .sendTransaction(getBase64EncodedWireTransaction(transaction), {
         encoding: "base64",
         preflightCommitment: "confirmed",

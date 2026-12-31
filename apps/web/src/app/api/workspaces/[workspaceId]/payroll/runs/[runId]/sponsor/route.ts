@@ -32,6 +32,10 @@ import {
   PayrollClaimEscrowError,
   preparePayrollClaimEscrowAccount
 } from "../../../../../../../../server/solana/payroll-claim-escrow";
+import {
+  SETUP_REQUEST_FINALITY_BUDGET_MS,
+  withRequestFinalityBudget
+} from "../../../../../../../../server/solana/request-finality-budget";
 import { denyPaidOnlyOperation } from "../../../../../../../../server/workspace-entitlement";
 
 type RouteContext = {
@@ -263,7 +267,9 @@ export async function POST(request: Request, { params }: RouteContext) {
     )) {
       return NextResponse.json({ error: "sponsored_claim_allocation_not_eligible" }, { status: 409 });
     }
-    const escrowPreparations = await Promise.all(selected.map(async (allocation) =>
+    // Every allocation's account setup waits for finality in parallel, so they share
+    // one request budget; the platform stops this request at 60 seconds.
+    const escrowPreparations = await withRequestFinalityBudget(() => Promise.all(selected.map(async (allocation) =>
       preparePayrollClaimEscrowAccount(db, {
         workspaceId,
         runId,
@@ -272,7 +278,7 @@ export async function POST(request: Request, { params }: RouteContext) {
         programId,
         mintAddress: config.PAYLORE_WRAPPED_USDC_MINT!
       })
-    ));
+    )), SETUP_REQUEST_FINALITY_BUDGET_MS);
     if (escrowPreparations.some((result) => result.status !== "ready")) {
       return NextResponse.json({
         status: "pending",

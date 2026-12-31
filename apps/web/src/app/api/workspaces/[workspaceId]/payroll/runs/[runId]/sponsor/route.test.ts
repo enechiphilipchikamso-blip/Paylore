@@ -68,6 +68,10 @@ vi.mock("../../../../../../../../server/solana/payroll-claim-escrow", () => ({
 }));
 
 import { POST } from "./route";
+import {
+  remainingFinalityMs,
+  SETUP_REQUEST_FINALITY_BUDGET_MS
+} from "../../../../../../../../server/solana/request-finality-budget";
 
 const context = { params: Promise.resolve({ workspaceId: "workspace-a", runId: "run-a" }) };
 const claimId = "01".repeat(32);
@@ -237,6 +241,48 @@ describe("payroll sponsor route", () => {
       status: "pending",
       error: "payroll_claim_escrow_setup_pending"
     });
+  });
+
+  it("runs the escrow setup of every selected allocation under one shared finality budget", async () => {
+    const secondClaimId = "02".repeat(32);
+    mocks.getWorkspacePayrollRun.mockResolvedValue({
+      run: {
+        id: "run-a",
+        status: "commit_pending",
+        managerConfirmedAt: new Date("2026-10-20T00:00:00Z"),
+        allocationCommitment: commitment
+      },
+      allocations: [claimId, secondClaimId].map((id, index) => ({
+        id: "allocation-" + index,
+        claimId: id,
+        amountCommitment: "ab".repeat(32),
+        amountCommitmentProof: ["cd".repeat(32)],
+        amountCommitmentLeafIndex: index,
+        contributorWalletAddress: "contributor-wallet-" + index,
+        status: "draft"
+      }))
+    });
+    const readings: Array<{ before: number; after: number }> = [];
+    mocks.preparePayrollClaimEscrowAccount.mockImplementation(async () => {
+      const before = remainingFinalityMs();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      readings.push({ before, after: remainingFinalityMs() });
+      return { status: "pending", tokenAccountAddress: "So11111111111111111111111111111111111111112" };
+    });
+
+    const response = await POST(request({ action: "prepare", claimIds: [claimId, secondClaimId] }), context);
+
+    expect(response.status).toBe(202);
+    expect(readings).toHaveLength(2);
+    for (const { before, after } of readings) {
+      // One request clock for the whole batch: it is the setup budget (not the default
+      // one), and it keeps running while an allocation waits instead of restarting.
+      expect(before).toBeLessThanOrEqual(SETUP_REQUEST_FINALITY_BUDGET_MS);
+      expect(before).toBeGreaterThan(SETUP_REQUEST_FINALITY_BUDGET_MS - 5_000);
+      expect(after).toBeLessThan(before);
+    }
+    // Both allocations read the same deadline, so they cannot add up to more than one budget.
+    expect(Math.abs(readings[0]!.after - readings[1]!.after)).toBeLessThan(1_000);
   });
 
   it("replays the same transaction while its blockhash remains valid", async () => {

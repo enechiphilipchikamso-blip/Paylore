@@ -2,7 +2,7 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 import {
-  AccountRole, addSignersToTransactionMessage, address, blockhash, createKeyPairSignerFromBytes, createSolanaRpc,
+  AccountRole, addSignersToTransactionMessage, address, blockhash, createKeyPairSignerFromBytes, type createSolanaRpc,
   createTransactionMessage,
   createTransactionPlanner, fetchEncodedAccount, getAddressEncoder,
   getBase64EncodedWireTransaction, getProgramDerivedAddress, isSome,
@@ -43,6 +43,7 @@ import {
 import { PayrollClaimVerificationError } from "./payroll-claim-verification-error";
 import { closeProofContexts, proofContextsReady } from "./proof-context-accounts";
 import { executeTransactionPlanSequentially } from "./sequential-plan-execution";
+import { createServerSolanaRpc } from "./bounded-rpc";
 import { configuredRpcEndpoint } from "./rpc-configured";
 import { remainingFinalityMs, withRequestFinalityBudget } from "./request-finality-budget";
 
@@ -349,7 +350,7 @@ async function recoverPayrollAllocationWithinBudget(
         operationKey: `payroll-recovery:${input.allocationId}`
       }
     );
-    const gasBalance = await createSolanaRpc(rpcEndpoint()).getBalance(gasSigner.address, { commitment: "confirmed" }).send();
+    const gasBalance = await createServerSolanaRpc(rpcEndpoint()).getBalance(gasSigner.address, { commitment: "confirmed" }).send();
     // @solana/kit returns lamports as a bigint; Number.isSafeInteger(bigint)
     // is always false, which previously rejected every funded Gas Tank.
     if (BigInt(gasBalance.value) <= 0n) {
@@ -371,7 +372,7 @@ async function recoverPayrollAllocationWithinBudget(
     if (escrow.status === "recovery_pending" && !validReason) {
       throw new PayrollConfidentialRecoveryError("payroll_recovery_reason_unavailable", 409);
     }
-    const rpc = createSolanaRpc(rpcEndpoint());
+    const rpc = createServerSolanaRpc(rpcEndpoint());
     const mintAddress = address(mint);
     const mintAccount = (await fetchMint(rpc, mintAddress)).data;
     if (mintAccount.decimals !== 6 ||
